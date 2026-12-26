@@ -1,4 +1,4 @@
-"""FastAPI + WebSocket Mission Control telemetry server for MESI-Bus."""
+"""FastAPI + WebSocket Mission Control telemetry & orchestration server for MESI-Bus."""
 
 from __future__ import annotations
 
@@ -11,11 +11,14 @@ import time
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 import redis.asyncio as redis
+from starlette.middleware.base import BaseHTTPMiddleware
 import uvicorn
+
+from mesi_mcp.orchestrator import AgentOrchestrator
 
 # ---------------------------------------------------------------------------
 # Configuration
@@ -25,6 +28,20 @@ REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 UI_DIR = Path(__file__).resolve().parent / "ui"
 MESI_SQLITE_PATH = os.getenv("MESI_SQLITE_PATH", str(REPO_ROOT / ".mesi_wal.db"))
 REDIS_URL = os.getenv("MESI_REDIS_URL", "redis://127.0.0.1:6379")
+
+
+class CacheControlMiddleware(BaseHTTPMiddleware):
+    """Disable browser caching on Studio static UI assets."""
+
+    async def dispatch(self, request: Request, call_next: Any) -> Any:
+        response = await call_next(request)
+        path = request.url.path
+        if (
+            path in ("/", "/styles.css", "/bus_canvas.js", "/app.js")
+            or path.startswith("/static/")
+        ):
+            response.headers["Cache-Control"] = "no-store"
+        return response
 
 
 # ---------------------------------------------------------------------------
@@ -130,7 +147,7 @@ class TelemetryStore:
         finally:
             conn.close()
 
-    async def get_last_events(self, limit: int = 100) -> list[dict[str, Any]]:
+    async def get_last_events(self, limit: int = 120) -> list[dict[str, Any]]:
         rev = await self.redis.xrevrange("stream:bus:events", "+", "-", count=limit)
         events: list[dict[str, Any]] = []
         for entry_id, fields in rev:
@@ -149,9 +166,11 @@ class TelemetryStore:
         events.reverse()
         return events
 
-    async def build_snapshot(self) -> dict[str, Any]:
-        """Collect complete live Redis + SQLite telemetry snapshot."""
-        # 1. Leases (mesi:lease:{rel_path}:{symbol})
+    async def build_snapshot(
+        self, orchestrator: AgentOrchestrator | None = None
+    ) -> dict[str, Any]:
+        """Collect complete live Redis + SQLite + Fleet runtime snapshot."""
+        # 1. Leases
         lease_keys = sorted(await self.redis.keys("mesi:lease:*"))
         leases: list[dict[str, Any]] = []
         for lkey in lease_keys:
@@ -173,7 +192,7 @@ class TelemetryStore:
                     }
                 )
 
-        # 2. Readers (mesi:readers:{rel_path})
+        # 2. Readers
         reader_keys = sorted(await self.redis.keys("mesi:readers:*"))
         readers: dict[str, list[str]] = {}
         for rkey in reader_keys:
@@ -182,7 +201,7 @@ class TelemetryStore:
             if members:
                 readers[rel_path] = members
 
-        # 3. Invalidations (mesi:invalid:{agent_id})
+        # 3. Invalidations
         invalid_keys = sorted(await self.redis.keys("mesi:invalid:*"))
         invalidations: dict[str, dict[str, str]] = {}
         for ikey in invalid_keys:
@@ -191,11 +210,10 @@ class TelemetryStore:
             if entries:
                 invalidations[agent_id] = entries
 
-        # 4. Symbols (mesi:sym:{rel_path}:{symbol})
+        # 4. Symbols
         sym_keys = sorted(await self.redis.keys("mesi:sym:*"))
         symbol_count = len(sym_keys)
         symbols: list[dict[str, Any]] = []
-        # Prioritize files with active readers, leases, or invalidations first, then recent updates
         active_files = set(readers.keys()) | {l["file"] for l in leases}
         for agent_invs in invalidations.values():
             for field in agent_invs:
@@ -228,8 +246,8 @@ class TelemetryStore:
         )
         symbols = symbols[:100]
 
-        # 5. Events (last 100)
-        events = await self.get_last_events(limit=100)
+        # 5. Events
+        events = await self.get_last_events(limit=120)
 
         # 6. Cursors & Agent Discovery
         cursor_keys = sorted(await self.redis.keys("mesi:cursor:*"))
@@ -238,7 +256,12 @@ class TelemetryStore:
             agent_id = ckey[len("mesi:cursor:") :]
             cursors[agent_id] = (await self.redis.get(ckey)) or "0-0"
 
-        agent_ids: set[str] = set(cursors.keys()) | set(invalidations.keys())
+        managed_agents = orchestrator.list_agents() if orchestrator else []
+        managed_map = {a["id"]: a for a in managed_agents}
+
+        agent_ids: set[str] = (
+            set(cursors.keys()) | set(invalidations.keys()) | set(managed_map.keys())
+        )
         for l in leases:
             if l["holder"]:
                 agent_ids.add(l["holder"])
@@ -262,6 +285,7 @@ class TelemetryStore:
                 state = "shared"
             else:
                 state = "idle"
+            mgr = managed_map.get(aid)
             agents.append(
                 {
                     "id": aid,
@@ -271,15 +295,25 @@ class TelemetryStore:
                     "leases": len(held_leases),
                     "readers": len(read_files),
                     "invalidations": len(inv_fields),
+                    "process_status": mgr["status"] if mgr else "external",
+                    "pid": mgr["pid"] if mgr else None,
+                    "model": mgr["model"] if mgr else "",
+                    "elapsed_s": mgr["elapsed_s"] if mgr else 0.0,
                 }
             )
 
-        # 7. SQLite Cold Plane
         wal_facts, tombstones = self._read_sqlite()
+        watcher_info = (
+            orchestrator.get_watcher_info()
+            if orchestrator
+            else {"status": "stopped", "pid": None, "repo_dir": "", "managed": False}
+        )
 
         return {
             "ts": time.time(),
             "agents": agents,
+            "managed_agents": managed_agents,
+            "watcher": watcher_info,
             "leases": leases,
             "readers": readers,
             "invalidations": invalidations,
@@ -292,12 +326,17 @@ class TelemetryStore:
 
 
 def _state_signature(snapshot: dict[str, Any]) -> str:
-    """Compute canonical string of mutable state fields (excluding volatile ts)."""
+    """Compute canonical string of mutable state fields (excluding volatile timestamps)."""
     stable = {
         "agents": [
-            {k: v for k, v in a.items() if k != "last_seen"}
+            {k: v for k, v in a.items() if k not in ("last_seen", "elapsed_s")}
             for a in snapshot.get("agents", [])
         ],
+        "managed_agents": [
+            {k: v for k, v in m.items() if k != "elapsed_s"}
+            for m in snapshot.get("managed_agents", [])
+        ],
+        "watcher": snapshot.get("watcher", {}),
         "leases": [
             {k: v for k, v in l.items() if k != "pttl_ms"}
             for l in snapshot.get("leases", [])
@@ -311,14 +350,29 @@ def _state_signature(snapshot: dict[str, Any]) -> str:
     return json.dumps(stable, sort_keys=True, separators=(",", ":"))
 
 
+async def _parse_json_body(request: Request) -> dict[str, Any]:
+    raw = await request.body()
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+        if not isinstance(parsed, dict):
+            raise HTTPException(status_code=400, detail="JSON object expected")
+        return parsed
+    except json.JSONDecodeError as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid JSON body: {exc}") from exc
+
+
 # ---------------------------------------------------------------------------
 # FastAPI App
 # ---------------------------------------------------------------------------
 
 
 def create_app() -> FastAPI:
-    app = FastAPI(title="MESI-Bus Mission Control")
+    app = FastAPI(title="MESI-Bus Swarm Command Center")
+    orchestrator = AgentOrchestrator(repo_root=REPO_ROOT)
     store = TelemetryStore()
+    app.add_middleware(CacheControlMiddleware)
 
     @app.on_event("startup")
     async def _startup() -> None:
@@ -326,6 +380,7 @@ def create_app() -> FastAPI:
 
     @app.on_event("shutdown")
     async def _shutdown() -> None:
+        await orchestrator.shutdown()
         await store.close()
 
     @app.get("/")
@@ -346,16 +401,78 @@ def create_app() -> FastAPI:
 
     app.mount("/static", StaticFiles(directory=str(UI_DIR)), name="static")
 
+    # -- Configuration & Repo --
+    @app.get("/api/config")
+    async def api_config() -> dict[str, Any]:
+        return orchestrator.get_config()
+
+    @app.get("/api/repo/check")
+    async def api_repo_check(path: str = "") -> dict[str, Any]:
+        return orchestrator.check_repo(path)
+
+    # -- Fleet Control --
+    @app.get("/api/agents")
+    async def api_agents() -> dict[str, Any]:
+        return {"agents": orchestrator.list_agents()}
+
+    @app.post("/api/agents/launch")
+    async def api_agents_launch(request: Request) -> dict[str, Any]:
+        body = await _parse_json_body(request)
+        return await orchestrator.launch_fleet(
+            repo_dir=str(body.get("repo_dir", "")),
+            count=int(body.get("count", 3)),
+            model=str(body.get("model", "")),
+            timeout_secs=int(body.get("timeout_secs", 300)),
+            shared_goal=str(body.get("shared_goal", "")),
+            auto_setup_config=bool(body.get("auto_setup_config", True)),
+            restart_watcher=bool(body.get("restart_watcher", False)),
+            agents=body.get("agents"),
+            store=store,
+        )
+
+    @app.post("/api/agents/stop-all")
+    async def api_agents_stop_all() -> dict[str, Any]:
+        return await orchestrator.stop_all(store=store)
+
+    @app.post("/api/agents/{agent_id}/stop")
+    async def api_agent_stop(agent_id: str) -> dict[str, Any]:
+        return await orchestrator.stop_agent(agent_id, store=store)
+
+    @app.get("/api/agents/{agent_id}/logs")
+    async def api_agent_logs(agent_id: str, tail: int = 300) -> dict[str, Any]:
+        return await orchestrator.get_logs(agent_id, tail=tail)
+
+    # -- Watcher & Bus Reset --
+    @app.get("/api/watcher")
+    async def api_watcher() -> dict[str, Any]:
+        return orchestrator.get_watcher_info()
+
+    @app.post("/api/watcher/restart")
+    async def api_watcher_restart(request: Request) -> dict[str, Any]:
+        body = await _parse_json_body(request)
+        repo_dir = str(body.get("repo_dir") or orchestrator.get_config()["default_repo"])
+        return await orchestrator.restart_watcher(repo_dir)
+
+    @app.post("/api/bus/reset")
+    async def api_bus_reset(request: Request) -> dict[str, Any]:
+        body = await _parse_json_body(request)
+        return await orchestrator.reset_bus(
+            store=store,
+            keep_symbols=bool(body.get("keep_symbols", True)),
+            clear_roster=bool(body.get("clear_roster", False)),
+        )
+
+    # -- Telemetry Snapshot & WebSocket --
     @app.get("/api/snapshot")
     async def api_snapshot() -> dict[str, Any]:
-        return await store.build_snapshot()
+        return await store.build_snapshot(orchestrator=orchestrator)
 
     @app.websocket("/ws/live")
     async def ws_live(websocket: WebSocket) -> None:
         await websocket.accept()
         send_lock = asyncio.Lock()
 
-        snapshot = await store.build_snapshot()
+        snapshot = await store.build_snapshot(orchestrator=orchestrator)
         async with send_lock:
             await websocket.send_json({"type": "SNAPSHOT", "data": snapshot})
 
@@ -398,7 +515,7 @@ def create_app() -> FastAPI:
             nonlocal last_sig
             while True:
                 await asyncio.sleep(0.3)
-                current = await store.build_snapshot()
+                current = await store.build_snapshot(orchestrator=orchestrator)
                 sig = _state_signature(current)
                 if sig != last_sig:
                     last_sig = sig
@@ -429,7 +546,6 @@ def create_app() -> FastAPI:
             rel_path = "src/demo_billing.py"
             symbol = "compute_invoice"
 
-            # t=0.0s: Shared READ readers + cursor registration
             await store.redis.sadd(f"mesi:readers:{rel_path}", "sim-agent-a", "sim-worker-b")
             await store.redis.set("mesi:cursor:sim-agent-a", "0-0")
             await store.redis.set("mesi:cursor:sim-worker-b", "0-0")
@@ -446,7 +562,6 @@ def create_app() -> FastAPI:
                 approximate=True,
             )
 
-            # t=0.8s: Exclusive INTENT lease
             await asyncio.sleep(0.8)
             await store.redis.set(
                 f"mesi:lease:{rel_path}:{symbol}",
@@ -471,7 +586,6 @@ def create_app() -> FastAPI:
                 approximate=True,
             )
 
-            # t=1.8s: AST_SIG_CHANGED + peer invalidation
             await asyncio.sleep(1.0)
             old_sig = "def compute_invoice(amount: float) -> float:"
             new_sig = "def compute_invoice(amount: float, currency: str = 'USD') -> float:"
@@ -507,7 +621,6 @@ def create_app() -> FastAPI:
                 approximate=True,
             )
 
-            # t=2.8s: GUIDANCE + WAL invariant
             await asyncio.sleep(1.0)
             store._write_sqlite_fact(
                 "billing/currency_contract",
@@ -531,7 +644,6 @@ def create_app() -> FastAPI:
                 approximate=True,
             )
 
-            # t=3.8s: TOMBSTONE
             await asyncio.sleep(1.0)
             store._write_sqlite_tombstone(
                 "sim-worker-b attempted stale write before rebasing currency param",
@@ -564,7 +676,7 @@ app = create_app()
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="MESI-Bus Mission Control Dashboard Server")
+    parser = argparse.ArgumentParser(description="MESI-Bus Swarm Command Center")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8765)
     args = parser.parse_args()

@@ -1,45 +1,4 @@
-import { MesiBusCanvas } from "/static/bus_canvas.js";
-
-const wsStatus = document.getElementById("ws-status");
-const activeAgents = document.getElementById("active-agents");
-const eventsSparkline = document.getElementById("events-sparkline");
-const eventsPerMin = document.getElementById("events-per-min");
-const symbolCounter = document.getElementById("symbol-counter");
-const btnSimulate = document.getElementById("btn-simulate");
-const btnPause = document.getElementById("btn-pause");
-const btnClear = document.getElementById("btn-clear");
-
-const busCanvasEl = document.getElementById("bus-canvas");
-const inspector = document.getElementById("inspector");
-const inspectorBody = document.getElementById("inspector-body");
-const inspectorOpen = document.getElementById("inspector-open");
-const inspectorClose = document.getElementById("inspector-close");
-
-const railCount = document.getElementById("rail-count");
-const filterChips = document.getElementById("filter-chips");
-const agentFilter = document.getElementById("agent-filter");
-const feedEl = document.getElementById("feed");
-
-const leaseCount = document.getElementById("lease-count");
-const leaseList = document.getElementById("lease-list");
-const cacheMatrix = document.getElementById("cache-matrix");
-
-const tabWal = document.getElementById("tab-wal");
-const tabTomb = document.getElementById("tab-tomb");
-const vaultWal = document.getElementById("vault-wal");
-const vaultTomb = document.getElementById("vault-tomb");
-const walTableBody = document.querySelector("#wal-table tbody");
-const tombstoneCards = document.getElementById("tombstone-cards");
-
-let canvas = null;
-let paused = false;
-let activeTypeFilter = "ALL";
-let activeAgentFilter = "ALL";
-let currentSnapshot = { agents: [], leases: [], readers: {}, invalidations: {}, events: [], wal_facts: [], tombstones: [] };
-let liveEvents = [];
-let eventTimestamps = [];
-let leaseSnapshotMs = Date.now();
-let reconnectDelay = 800;
+import { MesiBusCanvas, SequenceTimelineRenderer } from "/static/bus_canvas.js";
 
 function escapeHtml(text) {
   return String(text ?? "")
@@ -50,132 +9,441 @@ function escapeHtml(text) {
     .replace(/'/g, "&#039;");
 }
 
-function renderSnapshot(data) {
-  currentSnapshot = data || currentSnapshot;
-  leaseSnapshotMs = Date.now();
-
-  if (canvas) {
-    canvas.updateState(currentSnapshot);
-  }
-
-  const agents = currentSnapshot.agents || [];
-  activeAgents.textContent = String(agents.length);
-  symbolCounter.textContent = `${currentSnapshot.symbol_count || 0} SYMBOLS`;
-
-  // Populate agent dropdown cleanly while preserving selection
-  const prevAgent = agentFilter.value || "ALL";
-  const ids = new Set(agents.map((a) => a.id));
-  for (const ev of liveEvents) {
-    const aid = ev?.payload?.agent_id;
-    if (aid) ids.add(aid);
-  }
-  agentFilter.innerHTML = '<option value="ALL">ALL AGENTS</option>';
-  for (const id of Array.from(ids).sort()) {
-    const opt = document.createElement("option");
-    opt.value = id;
-    opt.textContent = id;
-    agentFilter.appendChild(opt);
-  }
-  agentFilter.value = ids.has(prevAgent) ? prevAgent : "ALL";
-  activeAgentFilter = agentFilter.value;
-
-  renderLeasesAndMatrix();
-  renderVault(currentSnapshot.wal_facts || [], currentSnapshot.tombstones || []);
+function formatDuration(sec) {
+  const s = Math.max(0, Math.floor(Number(sec) || 0));
+  const mm = String(Math.floor(s / 60)).padStart(2, "0");
+  const ss = String(s % 60).padStart(2, "0");
+  return `${mm}:${ss}`;
 }
 
-function renderLeasesAndMatrix() {
-  const leases = currentSnapshot.leases || [];
-  const readers = currentSnapshot.readers || {};
-  const invalidations = currentSnapshot.invalidations || {};
-  const elapsed = Date.now() - leaseSnapshotMs;
+const dom = {
+  repoPill: document.getElementById("repo-pill"),
+  watcherBadge: document.getElementById("watcher-badge"),
+  watcherStatus: document.getElementById("watcher-status"),
+  btnRestartWatcher: document.getElementById("btn-restart-watcher"),
+  wsStatus: document.getElementById("ws-status"),
+  runningCount: document.getElementById("running-count"),
+  activeAgents: document.getElementById("active-agents"),
+  eventsPerMin: document.getElementById("events-per-min"),
+  eventsSparkline: document.getElementById("events-sparkline"),
 
-  leaseCount.textContent = `${leases.length} lease${leases.length === 1 ? "" : "s"}`;
-  leaseList.innerHTML = "";
-  if (leases.length === 0) {
-    leaseList.innerHTML = '<div class="empty-note">No active write leases.</div>';
-  } else {
-    for (const l of leases) {
-      const rem = Math.max(0, (l.pttl_ms || 0) - elapsed);
-      const pct = Math.max(0, Math.min(100, (rem / 30000) * 100));
-      const row = document.createElement("div");
-      row.className = "lease-row";
-      row.innerHTML = `
-        <div class="lease-top">
-          <span><strong>${escapeHtml(l.file)}</strong>:${escapeHtml(l.symbol)}</span>
-          <span><span class="lease-holder">${escapeHtml(l.holder)}</span> · <span class="lease-ttl-text">${(rem / 1000).toFixed(1)}s</span></span>
-        </div>
-        <div class="ttl-progress"><div class="ttl-fill" style="width:${pct.toFixed(1)}%"></div></div>
-      `;
-      leaseList.appendChild(row);
+  btnStopAll: document.getElementById("btn-stop-all"),
+  btnSimulate: document.getElementById("btn-simulate"),
+  btnResetBus: document.getElementById("btn-reset-bus"),
+  btnPause: document.getElementById("btn-pause"),
+  btnClear: document.getElementById("btn-clear"),
+
+  repoDirInput: document.getElementById("repo-dir-input"),
+  btnCheckRepo: document.getElementById("btn-check-repo"),
+  repoPresets: document.getElementById("repo-presets"),
+  repoStatusBadge: document.getElementById("repo-status-badge"),
+
+  countDec: document.getElementById("count-dec"),
+  countInc: document.getElementById("count-inc"),
+  agentCountInput: document.getElementById("agent-count-input"),
+  countChips: document.querySelectorAll(".count-chip"),
+  agentSlotsSummary: document.getElementById("agent-slots-summary"),
+  modelSelect: document.getElementById("model-select"),
+  timeoutInput: document.getElementById("timeout-input"),
+  sharedGoalInput: document.getElementById("shared-goal-input"),
+  autoInitCheck: document.getElementById("auto-init-check"),
+  restartWatcherCheck: document.getElementById("restart-watcher-check"),
+  agentSlots: document.getElementById("agent-slots"),
+  btnLaunchFleet: document.getElementById("btn-launch-fleet"),
+  launchFeedback: document.getElementById("launch-feedback"),
+
+  rosterSummary: document.getElementById("roster-summary"),
+  fleetRoster: document.getElementById("fleet-roster"),
+
+  viewTabs: document.querySelectorAll(".view-tab"),
+  tabGraph: document.getElementById("tab-graph"),
+  tabComms: document.getElementById("tab-comms"),
+  tabLogs: document.getElementById("tab-logs"),
+  tabVault: document.getElementById("tab-vault"),
+  busCanvas: document.getElementById("bus-canvas"),
+  sequenceCanvas: document.getElementById("sequence-canvas"),
+  symbolCounter: document.getElementById("symbol-counter"),
+  commsStatsPill: document.getElementById("comms-stats-pill"),
+  toggleShowFiles: document.getElementById("toggle-show-files"),
+
+  commsPairFilter: document.getElementById("comms-pair-filter"),
+  commsThreadCount: document.getElementById("comms-thread-count"),
+  commsThreads: document.getElementById("comms-threads"),
+
+  logAgentSelect: document.getElementById("log-agent-select"),
+  btnLogRefresh: document.getElementById("btn-log-refresh"),
+  logAutoscroll: document.getElementById("log-autoscroll"),
+  btnLogStopAgent: document.getElementById("btn-log-stop-agent"),
+  logOutput: document.getElementById("log-output"),
+
+  leaseCount: document.getElementById("lease-count"),
+  leaseList: document.getElementById("lease-list"),
+  cacheMatrix: document.getElementById("cache-matrix"),
+  tabWal: document.getElementById("tab-wal"),
+  tabTomb: document.getElementById("tab-tomb"),
+  vaultWal: document.getElementById("vault-wal"),
+  vaultTomb: document.getElementById("vault-tomb"),
+  walTableBody: document.querySelector("#wal-table tbody"),
+  tombstoneCards: document.getElementById("tombstone-cards"),
+
+  railCount: document.getElementById("rail-count"),
+  filterChips: document.getElementById("filter-chips"),
+  agentFilter: document.getElementById("agent-filter"),
+  feed: document.getElementById("feed"),
+
+  inspector: document.getElementById("inspector"),
+  inspectorOpen: document.getElementById("inspector-open"),
+  inspectorClose: document.getElementById("inspector-close"),
+  inspectorTitle: document.getElementById("inspector-title"),
+  inspectorBody: document.getElementById("inspector-body"),
+};
+
+let busCanvas = null;
+let seqRenderer = null;
+let configModels = ["nvidia/nvidia/nemotron-3.5-lightning-30b-a3b"];
+let currentSnapshot = {
+  agents: [],
+  managed_agents: [],
+  watcher: { status: "stopped", pid: null, repo_dir: "", managed: false },
+  leases: [],
+  readers: {},
+  invalidations: {},
+  symbol_count: 0,
+  symbols: [],
+  events: [],
+  wal_facts: [],
+  tombstones: [],
+};
+let liveEvents = [];
+let eventTimestamps = [];
+let leaseSnapshotMs = Date.now();
+let activeTypeFilter = "ALL";
+let activeAgentFilter = "ALL";
+let activeTab = "graph";
+let paused = false;
+let autoScrollLogs = true;
+let showFiles = true;
+let selectedLogAgent = "";
+let logPollHandle = null;
+let reconnectDelay = 800;
+
+async function apiGet(url, params = null) {
+  const u = new URL(url, location.origin);
+  if (params) {
+    for (const [k, v] of Object.entries(params)) {
+      u.searchParams.set(k, String(v));
+    }
+  }
+  const resp = await fetch(u);
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) {
+    throw new Error(data.detail || `HTTP ${resp.status}`);
+  }
+  return data;
+}
+
+async function apiPost(url, body = {}) {
+  const resp = await fetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) {
+    throw new Error(data.detail || `HTTP ${resp.status}`);
+  }
+  return data;
+}
+
+function setFeedback(text, kind = "neutral") {
+  if (!dom.launchFeedback) return;
+  dom.launchFeedback.textContent = text;
+  dom.launchFeedback.className = `launch-feedback ${kind}`;
+}
+
+function setAgentCount(raw) {
+  const count = Math.max(1, Math.min(8, parseInt(raw, 10) || 3));
+  if (dom.agentCountInput) dom.agentCountInput.value = String(count);
+  if (dom.agentSlotsSummary) {
+    dom.agentSlotsSummary.textContent = `${count} agent${count === 1 ? "" : "s"}`;
+  }
+  if (dom.btnLaunchFleet) {
+    dom.btnLaunchFleet.innerHTML = `&#9654; Launch ${count} Agent${count === 1 ? "" : "s"}`;
+  }
+  dom.countChips.forEach((chip) => {
+    chip.classList.toggle("active", Number(chip.dataset.count) === count);
+  });
+  rebuildAgentSlots(count);
+}
+
+function rebuildAgentSlots(count) {
+  if (!dom.agentSlots) return;
+  const existing = Array.from(dom.agentSlots.querySelectorAll(".agent-slot")).map((card) => ({
+    id: card.querySelector(".slot-id")?.value || "",
+    model: card.querySelector(".slot-model")?.value || "",
+    role: card.querySelector(".slot-role")?.value || "",
+    prompt: card.querySelector(".slot-prompt")?.value || "",
+  }));
+
+  const defaultModel = dom.modelSelect?.value || configModels[0];
+  dom.agentSlots.innerHTML = "";
+  for (let i = 0; i < count; i++) {
+    const prev = existing[i] || {};
+    const aid = prev.id || `agent-${i + 1}`;
+    const selectedModel = prev.model && configModels.includes(prev.model) ? prev.model : defaultModel;
+    const card = document.createElement("div");
+    card.className = "agent-slot";
+
+    const optionsHtml = configModels
+      .map(
+        (m) =>
+          `<option value="${escapeHtml(m)}"${m === selectedModel ? " selected" : ""}>${escapeHtml(m)}</option>`,
+      )
+      .join("");
+
+    card.innerHTML = `
+      <div class="slot-top">
+        <input class="input slot-id" type="text" value="${escapeHtml(aid)}" placeholder="agent-${i + 1}" />
+        <input class="input slot-role" type="text" value="${escapeHtml(prev.role || "")}" placeholder="Role (optional)" />
+      </div>
+      <select class="input select-input slot-model">${optionsHtml}</select>
+      <textarea class="input slot-prompt" placeholder="Custom prompt (leave blank for autonomous coordination)">${escapeHtml(prev.prompt || "")}</textarea>
+    `;
+    dom.agentSlots.appendChild(card);
+  }
+}
+
+async function checkRepo() {
+  const path = dom.repoDirInput?.value.trim();
+  if (!path || !dom.repoStatusBadge) return;
+  try {
+    const res = await apiGet("/api/repo/check", { path });
+    if (!res.exists) {
+      dom.repoStatusBadge.textContent = `Missing folder: ${res.path}`;
+      dom.repoStatusBadge.className = "repo-badge invalid";
+      return;
+    }
+    const flags = [
+      res.is_git ? "git ok" : "no .git",
+      res.has_opencode_json ? "opencode.json ok" : "needs opencode.json (auto-init ready)",
+      res.has_agents_md ? "AGENTS.md ok" : "needs AGENTS.md (auto-init ready)",
+    ];
+    dom.repoStatusBadge.textContent = `${res.path} · ${flags.join(" · ")}`;
+    dom.repoStatusBadge.className =
+      res.has_opencode_json && res.has_agents_md ? "repo-badge valid" : "repo-badge warn";
+  } catch (err) {
+    dom.repoStatusBadge.textContent = `Error: ${err.message}`;
+    dom.repoStatusBadge.className = "repo-badge invalid";
+  }
+}
+
+function renderWatcherAndRepo(snapshot) {
+  const w = snapshot.watcher || {};
+  const repoLabel = w.repo_dir || dom.repoDirInput?.value.trim() || "unconfigured";
+  if (dom.repoPill) {
+    dom.repoPill.textContent = repoLabel.split(/[\\/]/).filter(Boolean).pop() || repoLabel;
+    dom.repoPill.title = repoLabel;
+  }
+
+  const externalActive = w.status !== "running" && (snapshot.symbol_count || 0) > 0;
+  if (dom.watcherStatus) {
+    dom.watcherStatus.textContent =
+      w.status === "running"
+        ? `pid ${w.pid}`
+        : externalActive
+          ? "active (ext)"
+          : "offline";
+  }
+  if (dom.watcherBadge) {
+    dom.watcherBadge.className =
+      w.status === "running" || externalActive ? "pill pill-ok" : "pill pill-off";
+  }
+}
+
+function renderFleetRoster(snapshot) {
+  if (!dom.fleetRoster) return;
+  const managed = snapshot.managed_agents || [];
+  const busMap = new Map((snapshot.agents || []).map((a) => [a.id, a]));
+  const msgCounts = new Map();
+  for (const ev of liveEvents) {
+    const aid = ev?.payload?.agent_id;
+    if (aid) msgCounts.set(aid, (msgCounts.get(aid) || 0) + 1);
+  }
+
+  // Merge managed processes first, then external bus peers
+  const rows = [];
+  const seen = new Set();
+  for (const m of managed) {
+    seen.add(m.id);
+    const b = busMap.get(m.id) || {};
+    rows.push({ ...b, ...m, managed: true, msgs: msgCounts.get(m.id) || 0 });
+  }
+  for (const b of snapshot.agents || []) {
+    if (!seen.has(b.id)) {
+      rows.push({
+        id: b.id,
+        status: "external",
+        pid: null,
+        model: "",
+        role: "bus peer",
+        elapsed_s: 0,
+        leases: b.leases || 0,
+        readers: b.readers || 0,
+        invalidations: b.invalidations || 0,
+        managed: false,
+        msgs: msgCounts.get(b.id) || 0,
+      });
     }
   }
 
-  // Build file cache-line matrix
-  const fileRows = new Map();
-  for (const [fp, rList] of Object.entries(readers)) {
-    fileRows.set(fp, { file: fp, state: "S", owner: "—", readers: rList, invs: [] });
+  const runningTotal = rows.filter((r) => r.status === "running").length;
+  if (dom.runningCount) dom.runningCount.textContent = String(runningTotal);
+  if (dom.rosterSummary) {
+    dom.rosterSummary.textContent = `${runningTotal} running / ${rows.length} total`;
   }
-  for (const l of leases) {
-    const entry = fileRows.get(l.file) || { file: l.file, state: "E", owner: l.holder, readers: [], invs: [] };
-    entry.state = "E";
-    entry.owner = l.holder;
-    fileRows.set(l.file, entry);
-  }
-  for (const [aid, fields] of Object.entries(invalidations)) {
-    for (const [field, diff] of Object.entries(fields)) {
-      const fp = field.split(":")[0];
-      const entry = fileRows.get(fp) || { file: fp, state: "I", owner: "—", readers: [], invs: [] };
-      entry.state = "I";
-      entry.invs.push(`${aid}: ${field} (${diff})`);
-      fileRows.set(fp, entry);
+
+  // Update Log Agent dropdown preserving selection
+  if (dom.logAgentSelect) {
+    const prev = dom.logAgentSelect.value || selectedLogAgent;
+    const managedOnly = rows.filter((r) => r.managed);
+    dom.logAgentSelect.innerHTML = '<option value="">Select a launched agent...</option>';
+    for (const r of managedOnly) {
+      const opt = document.createElement("option");
+      opt.value = r.id;
+      opt.textContent = `${r.id} (${r.status})`;
+      dom.logAgentSelect.appendChild(opt);
+    }
+    if (prev && managedOnly.some((r) => r.id === prev)) {
+      dom.logAgentSelect.value = prev;
     }
   }
 
-  if (fileRows.size === 0) {
-    cacheMatrix.innerHTML = '<div class="empty-note">No active cache-lines tracked yet.</div>';
+  if (rows.length === 0) {
+    dom.fleetRoster.innerHTML =
+      '<div class="empty-note">Configure count above and click Launch, or click Simulate.</div>';
     return;
   }
 
-  let html = '<table class="cache-table"><thead><tr><th>FILE</th><th>MESI</th><th>OWNER / READERS</th></tr></thead><tbody>';
-  for (const row of fileRows.values()) {
-    const info = row.invs.length
-      ? `${row.invs.length} stale invalidation(s)`
-      : `owner=${escapeHtml(row.owner)} · readers=[${escapeHtml(row.readers.join(", "))}]`;
-    html += `<tr><td>${escapeHtml(row.file)}</td><td><span class="mesi-pill ${row.state}">${row.state}</span></td><td>${info}</td></tr>`;
-  }
-  html += "</tbody></table>";
-  cacheMatrix.innerHTML = html;
+  dom.fleetRoster.innerHTML = rows
+    .map((a) => {
+      const st = a.status || "external";
+      const badgeCls =
+        st === "running"
+          ? "online"
+          : st === "completed"
+            ? "completed"
+            : st === "killed" || st === "failed" || st === "timed_out"
+              ? "offline"
+              : "idle";
+      const stopBtn =
+        a.managed && st === "running"
+          ? `<button class="btn btn-xs btn-danger roster-stop" data-id="${escapeHtml(a.id)}" type="button">Stop</button>`
+          : "";
+      const logsBtn = a.managed
+        ? `<button class="btn btn-xs btn-ghost roster-logs" data-id="${escapeHtml(a.id)}" type="button">Logs</button>`
+        : "";
+      const relaunchBtn = `<button class="btn btn-xs btn-accent-outline roster-relaunch" data-id="${escapeHtml(a.id)}" type="button">Relaunch</button>`;
+      return `
+        <div class="agent-card ${escapeHtml(st)}" data-agent-id="${escapeHtml(a.id)}" data-started-at="${a.started_at || ""}">
+          <div class="card-header">
+            <span class="agent-id">${escapeHtml(a.id)}</span>
+            <span class="status-badge ${badgeCls}">${escapeHtml(st)}</span>
+          </div>
+          <div class="card-meta">
+            <span>${escapeHtml((a.model || a.role || "external").split("/").slice(-1)[0])}</span>
+            <span>${a.pid ? `pid ${a.pid} · ` : ""}<span class="elapsed-clock">${formatDuration(a.elapsed_s)}</span></span>
+          </div>
+          <div class="card-stats">
+            <span>L:${a.leases || 0}</span>
+            <span>R:${a.readers || 0}</span>
+            <span>I:${a.invalidations || 0}</span>
+            <span>MSG:${a.msgs || 0}</span>
+          </div>
+          <div class="card-actions">
+            ${logsBtn}
+            ${stopBtn}
+            ${relaunchBtn}
+            <button class="btn btn-xs btn-ghost roster-inspect" data-id="${escapeHtml(a.id)}" type="button">Inspect</button>
+          </div>
+        </div>
+      `;
+    })
+    .join("");
 }
 
-function renderVault(facts, tombstones) {
-  walTableBody.innerHTML = "";
-  if (facts.length === 0) {
-    walTableBody.innerHTML = '<tr><td colspan="3" class="empty-note">No WAL invariants recorded.</td></tr>';
-  } else {
-    for (const f of facts) {
-      const tr = document.createElement("tr");
-      tr.innerHTML = `<td>${escapeHtml(f.k)}</td><td>${escapeHtml(f.v)}</td><td>${escapeHtml(f.author || "—")}</td>`;
-      walTableBody.appendChild(tr);
-    }
+function renderPeerDialogues() {
+  if (!dom.commsThreads) return;
+  const pairFilter = dom.commsPairFilter?.value || "ALL";
+  const filtered = liveEvents.filter((ev) => {
+    if (pairFilter === "ALL") return true;
+    const aid = ev?.payload?.agent_id || "";
+    const tgt = ev?.payload?.target || "";
+    return aid === pairFilter || tgt === pairFilter;
+  });
+
+  if (dom.commsThreadCount) {
+    dom.commsThreadCount.textContent = `${filtered.length} message${filtered.length === 1 ? "" : "s"}`;
+  }
+  if (dom.commsStatsPill) {
+    dom.commsStatsPill.textContent = `${liveEvents.length} msgs`;
   }
 
-  tombstoneCards.innerHTML = "";
-  if (tombstones.length === 0) {
-    tombstoneCards.innerHTML = '<div class="empty-note">No tombstones recorded.</div>';
-  } else {
-    for (const t of tombstones) {
-      const card = document.createElement("div");
-      card.className = "tombstone-card";
-      card.innerHTML = `
-        <div class="summary">${escapeHtml(t.summary)}</div>
-        <div class="error-sig">${escapeHtml(t.error_sig)}</div>
-      `;
-      tombstoneCards.appendChild(card);
-    }
+  if (filtered.length === 0) {
+    dom.commsThreads.innerHTML =
+      '<div class="empty-note">No peer-to-peer messages captured yet. Launch agents or click Simulate.</div>';
+    return;
   }
+
+  dom.commsThreads.innerHTML = filtered
+    .slice(-100)
+    .reverse()
+    .map((ev) => {
+      const type = (ev.type || "EVENT").toUpperCase();
+      const p = ev.payload || {};
+      const sender = p.agent_id || "bus";
+      const receiver = p.target ? p.target : type === "GUIDANCE" ? "All Peers (Broadcast)" : p.file || p.rel_path || "MESI Bus";
+
+      let body = "";
+      if (type === "GUIDANCE") {
+        body = `<div>${escapeHtml(p.msg || "")}</div>`;
+        if (p.fact_key) {
+          body += `<div class="diff-preview"><span class="diff-added">WAL [${escapeHtml(p.fact_key)}]: ${escapeHtml(p.fact_val || "")}</span></div>`;
+        }
+      } else if (type === "INTENT") {
+        body = `<div>Claimed lease on <strong>${escapeHtml(p.file || "")}:${escapeHtml(p.symbol || "")}</strong></div><div class="muted">${escapeHtml(p.plan || "")}</div>`;
+      } else if (type === "AST_SIG_CHANGED") {
+        body = `
+          <div>Signature change in <strong>${escapeHtml(p.rel_path || "")}:${escapeHtml(p.symbol || "")}</strong></div>
+          <div class="diff-preview">
+            <span class="diff-removed">- ${escapeHtml(p.old_sig || "(none)")}</span>
+            <span class="diff-added">+ ${escapeHtml(p.new_sig || "")}</span>
+          </div>
+        `;
+      } else if (type === "TOMBSTONE") {
+        body = `<div>${escapeHtml(p.summary || "")}</div><div class="diff-preview"><span class="diff-removed">${escapeHtml(p.error_sig || "")}</span></div>`;
+      } else {
+        body = `<div class="muted">${escapeHtml(JSON.stringify(p))}</div>`;
+      }
+
+      return `
+        <div class="comms-thread ${escapeHtml(type)}">
+          <div class="thread-header">
+            <span class="thread-route">
+              <span>${escapeHtml(sender)}</span>
+              <span class="thread-arrow">&#8594;</span>
+              <span class="thread-target">${escapeHtml(receiver)}</span>
+            </span>
+            <span class="thread-type">${escapeHtml(type)}</span>
+          </div>
+          <div class="thread-body">${body}</div>
+        </div>
+      `;
+    })
+    .join("");
 }
 
 function renderFeed() {
+  if (!dom.feed) return;
   const filtered = liveEvents.filter((ev) => {
     const type = (ev.type || "").toUpperCase();
     const agent = ev.payload?.agent_id || "";
@@ -184,69 +452,161 @@ function renderFeed() {
     return typeMatch && agentMatch;
   });
 
-  railCount.textContent = `${filtered.length} event${filtered.length === 1 ? "" : "s"}`;
-  feedEl.innerHTML = "";
+  if (dom.railCount) {
+    dom.railCount.textContent = `${filtered.length} event${filtered.length === 1 ? "" : "s"}`;
+  }
   if (filtered.length === 0) {
-    feedEl.innerHTML = '<div class="empty-note">Waiting for bus signals...</div>';
+    dom.feed.innerHTML = '<div class="empty-note">Waiting for bus signals...</div>';
     return;
   }
 
-  for (const ev of filtered.slice(-80).reverse()) {
-    const type = (ev.type || "EVENT").toUpperCase();
-    const p = ev.payload || {};
-    const agent = p.agent_id || "bus";
-    const item = document.createElement("div");
-    item.className = `feed-item ${type}`;
-
-    let bodyHtml = "";
-    if (type === "AST_SIG_CHANGED") {
-      bodyHtml = `
-        <div><strong>${escapeHtml(p.rel_path || "")}:${escapeHtml(p.symbol || "")}</strong></div>
-        <div class="diff-preview">
-          <span class="diff-removed">- ${escapeHtml(p.old_sig || "(none)")}</span>
-          <span class="diff-added">+ ${escapeHtml(p.new_sig || "")}</span>
+  dom.feed.innerHTML = filtered
+    .slice(-80)
+    .reverse()
+    .map((ev) => {
+      const type = (ev.type || "EVENT").toUpperCase();
+      const p = ev.payload || {};
+      const agent = p.agent_id || "bus";
+      let body = "";
+      if (type === "AST_SIG_CHANGED") {
+        body = `<strong>${escapeHtml(p.rel_path || "")}:${escapeHtml(p.symbol || "")}</strong>
+          <div class="diff-preview"><span class="diff-removed">- ${escapeHtml(p.old_sig || "(none)")}</span><span class="diff-added">+ ${escapeHtml(p.new_sig || "")}</span></div>`;
+      } else if (type === "INTENT") {
+        body = `<strong>${escapeHtml(p.file || "")}:${escapeHtml(p.symbol || "")}</strong><div>${escapeHtml(p.plan || "")}</div>`;
+      } else if (type === "GUIDANCE") {
+        body = `${p.target ? `<span class="muted">to ${escapeHtml(p.target)}:</span> ` : ""}${escapeHtml(p.msg || "")}`;
+      } else if (type === "TOMBSTONE") {
+        body = `<div>${escapeHtml(p.summary || "")}</div><div class="diff-removed">${escapeHtml(p.error_sig || "")}</div>`;
+      } else {
+        body = escapeHtml(JSON.stringify(p));
+      }
+      return `
+        <div class="feed-item ${escapeHtml(type)}">
+          <div class="feed-meta">
+            <span class="feed-type">${escapeHtml(type)}</span>
+            <span class="feed-agent">${escapeHtml(agent)}</span>
+          </div>
+          <div class="feed-body">${body}</div>
         </div>
       `;
-    } else if (type === "INTENT") {
-      bodyHtml = `<div><strong>${escapeHtml(p.file || "")}:${escapeHtml(p.symbol || "")}</strong></div><div>${escapeHtml(p.plan || "")}</div>`;
-    } else if (type === "GUIDANCE") {
-      bodyHtml = `<div>${escapeHtml(p.msg || "")}</div>`;
-    } else if (type === "TOMBSTONE") {
-      bodyHtml = `<div>${escapeHtml(p.summary || "")}</div><div class="diff-removed">${escapeHtml(p.error_sig || "")}</div>`;
-    } else {
-      bodyHtml = `<div>${escapeHtml(JSON.stringify(p))}</div>`;
-    }
+    })
+    .join("");
+}
 
-    item.innerHTML = `
-      <div class="feed-meta">
-        <span class="feed-type">${escapeHtml(type)}</span>
-        <span class="feed-agent">${escapeHtml(agent)}</span>
-      </div>
-      <div class="feed-body">${bodyHtml}</div>
-    `;
-    feedEl.appendChild(item);
+function renderLeasesAndVault() {
+  const leases = currentSnapshot.leases || [];
+  const readers = currentSnapshot.readers || {};
+  const invalidations = currentSnapshot.invalidations || {};
+  const elapsed = Date.now() - leaseSnapshotMs;
+
+  if (dom.leaseCount) {
+    dom.leaseCount.textContent = `${leases.length} lease${leases.length === 1 ? "" : "s"}`;
+  }
+  if (dom.leaseList) {
+    if (leases.length === 0) {
+      dom.leaseList.innerHTML = '<div class="empty-note">No active exclusive write leases.</div>';
+    } else {
+      dom.leaseList.innerHTML = leases
+        .map((l) => {
+          const rem = Math.max(0, (l.pttl_ms || 0) - elapsed);
+          const pct = Math.max(0, Math.min(100, (rem / 30000) * 100));
+          return `
+            <div class="lease-row">
+              <div class="lease-top">
+                <span><strong>${escapeHtml(l.file)}</strong>:${escapeHtml(l.symbol)}</span>
+                <span>${escapeHtml(l.holder)} · ${(rem / 1000).toFixed(1)}s</span>
+              </div>
+              <div class="ttl-progress"><div class="ttl-fill" style="width:${pct.toFixed(1)}%"></div></div>
+            </div>
+          `;
+        })
+        .join("");
+    }
+  }
+
+  if (dom.cacheMatrix) {
+    const fileRows = new Map();
+    for (const [fp, rList] of Object.entries(readers)) {
+      fileRows.set(fp, { file: fp, state: "S", owner: "—", readers: rList, invs: [] });
+    }
+    for (const l of leases) {
+      const entry = fileRows.get(l.file) || { file: l.file, state: "E", owner: l.holder, readers: [], invs: [] };
+      entry.state = "E";
+      entry.owner = l.holder;
+      fileRows.set(l.file, entry);
+    }
+    for (const [aid, fields] of Object.entries(invalidations)) {
+      for (const [field, diff] of Object.entries(fields)) {
+        const fp = field.split(":")[0];
+        const entry = fileRows.get(fp) || { file: fp, state: "I", owner: "—", readers: [], invs: [] };
+        entry.state = "I";
+        entry.invs.push(`${aid}: ${field} (${diff})`);
+        fileRows.set(fp, entry);
+      }
+    }
+    if (fileRows.size === 0) {
+      dom.cacheMatrix.innerHTML = '<div class="empty-note">No file cache-lines tracked yet.</div>';
+    } else {
+      let html = "<table><thead><tr><th>FILE</th><th>MESI</th><th>OWNER / READERS</th></tr></thead><tbody>";
+      for (const row of fileRows.values()) {
+        const info = row.invs.length
+          ? `${row.invs.length} invalidation(s)`
+          : `owner=${escapeHtml(row.owner)} · readers=[${escapeHtml(row.readers.join(", "))}]`;
+        html += `<tr><td>${escapeHtml(row.file)}</td><td><span class="mesi-pill ${row.state}">${row.state}</span></td><td>${info}</td></tr>`;
+      }
+      dom.cacheMatrix.innerHTML = `${html}</tbody></table>`;
+    }
+  }
+
+  if (dom.walTableBody) {
+    const facts = currentSnapshot.wal_facts || [];
+    dom.walTableBody.innerHTML =
+      facts.length === 0
+        ? '<tr><td colspan="3" class="empty-note">No WAL invariants recorded.</td></tr>'
+        : facts
+            .map(
+              (f) =>
+                `<tr><td>${escapeHtml(f.k)}</td><td>${escapeHtml(f.v)}</td><td>${escapeHtml(f.author || "—")}</td></tr>`,
+            )
+            .join("");
+  }
+
+  if (dom.tombstoneCards) {
+    const tombs = currentSnapshot.tombstones || [];
+    dom.tombstoneCards.innerHTML =
+      tombs.length === 0
+        ? '<div class="empty-note">No failure tombstones recorded.</div>'
+        : tombs
+            .map(
+              (t) => `
+                <div class="tombstone-card">
+                  <div class="summary">${escapeHtml(t.summary)}</div>
+                  <div class="error-sig">${escapeHtml(t.error_sig)}</div>
+                </div>
+              `,
+            )
+            .join("");
   }
 }
 
 function updateSparkline() {
   const now = Date.now();
   eventTimestamps = eventTimestamps.filter((t) => now - t <= 60000);
-  eventsPerMin.textContent = String(eventTimestamps.length);
-
-  const ctx = eventsSparkline.getContext("2d");
-  const w = eventsSparkline.width;
-  const h = eventsSparkline.height;
+  if (dom.eventsPerMin) dom.eventsPerMin.textContent = String(eventTimestamps.length);
+  if (!dom.eventsSparkline) return;
+  const ctx = dom.eventsSparkline.getContext("2d");
+  const w = dom.eventsSparkline.width;
+  const h = dom.eventsSparkline.height;
   ctx.clearRect(0, 0, w, h);
 
   const buckets = new Array(12).fill(0);
   for (const t of eventTimestamps) {
-    const age = now - t;
-    const idx = Math.min(11, Math.max(0, 11 - Math.floor(age / 5000)));
+    const idx = Math.min(11, Math.max(0, 11 - Math.floor((now - t) / 5000)));
     buckets[idx] += 1;
   }
   const maxVal = Math.max(1, ...buckets);
-  ctx.strokeStyle = "#00e5ff";
-  ctx.lineWidth = 1.5;
+  ctx.strokeStyle = "#38bdf8";
+  ctx.lineWidth = 1.6;
   ctx.beginPath();
   buckets.forEach((val, idx) => {
     const x = (idx / 11) * (w - 4) + 2;
@@ -257,34 +617,158 @@ function updateSparkline() {
   ctx.stroke();
 }
 
-function pushEvent(ev) {
+function renderSnapshot(data) {
+  currentSnapshot = data || currentSnapshot;
+  leaseSnapshotMs = Date.now();
+
+  if (dom.activeAgents) dom.activeAgents.textContent = String((currentSnapshot.agents || []).length);
+  if (dom.symbolCounter) dom.symbolCounter.textContent = `${currentSnapshot.symbol_count || 0} SYMBOLS`;
+
+  const agentIds = new Set((currentSnapshot.agents || []).map((a) => a.id));
+  for (const m of currentSnapshot.managed_agents || []) agentIds.add(m.id);
+  for (const ev of liveEvents) {
+    if (ev?.payload?.agent_id) agentIds.add(ev.payload.agent_id);
+  }
+  const sortedIds = Array.from(agentIds).sort();
+
+  for (const [sel, fallback] of [
+    [dom.agentFilter, "ALL AGENTS"],
+    [dom.commsPairFilter, "All Agents & Peers"],
+  ]) {
+    if (!sel) continue;
+    const prev = sel.value || "ALL";
+    sel.innerHTML = `<option value="ALL">${fallback}</option>`;
+    for (const id of sortedIds) {
+      const opt = document.createElement("option");
+      opt.value = id;
+      opt.textContent = id;
+      sel.appendChild(opt);
+    }
+    sel.value = agentIds.has(prev) ? prev : "ALL";
+  }
+  activeAgentFilter = dom.agentFilter?.value || "ALL";
+
+  renderWatcherAndRepo(currentSnapshot);
+  renderFleetRoster(currentSnapshot);
+  renderLeasesAndVault();
+  renderPeerDialogues();
+  renderFeed();
+  if (busCanvas) busCanvas.updateState(currentSnapshot);
+  if (seqRenderer) seqRenderer.update(currentSnapshot.agents || [], liveEvents);
+}
+
+function pushEventHandler(ev) {
   liveEvents.push(ev);
   if (liveEvents.length > 200) liveEvents = liveEvents.slice(-200);
   eventTimestamps.push(Date.now());
   updateSparkline();
+  renderPeerDialogues();
   renderFeed();
-  if (canvas) canvas.triggerPulse(ev);
+  if (busCanvas) {
+    busCanvas.updateState({ ...currentSnapshot, events: liveEvents });
+    busCanvas.triggerPulse(ev);
+  }
+  if (seqRenderer) {
+    seqRenderer.update(currentSnapshot.agents || [], liveEvents);
+  }
 }
 
-function handleWsPayload(raw) {
-  if (paused) return;
-  let msg;
-  try {
-    msg = JSON.parse(raw);
-  } catch {
+function showInspector(item) {
+  if (!dom.inspector || !dom.inspectorBody || !item) return;
+  dom.inspector.classList.add("open");
+  if (dom.inspectorTitle) {
+    dom.inspectorTitle.textContent =
+      item.kind === "agent"
+        ? `Agent // ${item.id}`
+        : item.kind === "edge"
+          ? `Comms // ${item.from} -> ${item.to}`
+          : item.kind === "message"
+            ? "Message Detail"
+            : `File // ${item.id}`;
+  }
+
+  if (item.kind === "agent") {
+    const mgr = (currentSnapshot.managed_agents || []).find((m) => m.id === item.id);
+    const recentMsgs = liveEvents.filter(
+      (ev) => ev?.payload?.agent_id === item.id || ev?.payload?.target === item.id,
+    );
+    dom.inspectorBody.innerHTML = `
+      <div class="insp-row"><span class="insp-k">Agent ID</span><span class="insp-v">${escapeHtml(item.id)}</span></div>
+      <div class="insp-row"><span class="insp-k">MESI State</span><span class="insp-v"><span class="mesi-pill ${escapeHtml(item.mesi || "S")}">${escapeHtml(item.mesi || "S")}</span></span></div>
+      <div class="insp-row"><span class="insp-k">Runtime</span><span class="insp-v">${escapeHtml(mgr ? `${mgr.status} (pid ${mgr.pid || "-"})` : "external peer")}</span></div>
+      <div class="insp-actions">
+        ${mgr ? `<button class="btn btn-xs btn-ghost insp-logs" data-id="${escapeHtml(item.id)}" type="button">View Console</button>` : ""}
+        ${mgr && mgr.status === "running" ? `<button class="btn btn-xs btn-danger insp-stop" data-id="${escapeHtml(item.id)}" type="button">Stop Agent</button>` : ""}
+      </div>
+      <div class="section-title" style="margin-top:8px">Recent Comms (${recentMsgs.length})</div>
+      <pre class="diff-preview">${escapeHtml(JSON.stringify(recentMsgs.slice(-8), null, 2))}</pre>
+      <div class="section-title">State Snapshot</div>
+      <pre class="diff-preview">${escapeHtml(JSON.stringify(item.data, null, 2))}</pre>
+    `;
     return;
   }
 
-  if (msg.type === "SNAPSHOT" && msg.data) {
-    liveEvents = (msg.data.events || []).slice();
-    renderSnapshot(msg.data);
-    renderFeed();
-  } else if (msg.type === "BUS_EVENT") {
-    const ev = msg.event || msg.data;
-    if (ev) pushEvent(ev);
-  } else if (msg.type === "STATE_UPDATE" && msg.data) {
-    renderSnapshot(msg.data);
+  dom.inspectorBody.innerHTML = `
+    <div class="insp-row"><span class="insp-k">Kind</span><span class="insp-v">${escapeHtml(item.kind)}</span></div>
+    <div class="insp-row"><span class="insp-k">ID</span><span class="insp-v">${escapeHtml(item.id || "")}</span></div>
+    <pre class="diff-preview">${escapeHtml(JSON.stringify(item.data || item, null, 2))}</pre>
+  `;
+}
+
+function switchTab(tabName) {
+  activeTab = tabName;
+  dom.viewTabs.forEach((b) => b.classList.toggle("active", b.dataset.tab === tabName));
+  if (dom.tabGraph) dom.tabGraph.hidden = tabName !== "graph";
+  if (dom.tabComms) dom.tabComms.hidden = tabName !== "comms";
+  if (dom.tabLogs) dom.tabLogs.hidden = tabName !== "logs";
+  if (dom.tabVault) dom.tabVault.hidden = tabName !== "vault";
+
+  if (tabName === "graph" && busCanvas) busCanvas.resize();
+  if (tabName === "comms" && seqRenderer) {
+    seqRenderer.update(currentSnapshot.agents || [], liveEvents);
   }
+  if (tabName === "logs" && selectedLogAgent) {
+    pollAgentLogs(selectedLogAgent);
+  }
+}
+
+async function pollAgentLogs(agentId) {
+  if (!agentId || !dom.logOutput) return;
+  try {
+    const res = await apiGet(`/api/agents/${encodeURIComponent(agentId)}/logs`, { tail: 350 });
+    if (!res.lines || res.lines.length === 0) {
+      dom.logOutput.textContent = `[${agentId}] Waiting for process output (${res.status})...`;
+    } else {
+      dom.logOutput.innerHTML = res.lines
+        .map((ln) => {
+          const cls = /error|traceback|exception|failed/i.test(ln)
+            ? "log-line-err"
+            : /mesi-bus|tool|write_file|bus_guide|bus_intent/i.test(ln)
+              ? "log-line-tool"
+              : "";
+          return `<div class="${cls}">${escapeHtml(ln)}</div>`;
+        })
+        .join("");
+    }
+    if (autoScrollLogs) {
+      dom.logOutput.scrollTop = dom.logOutput.scrollHeight;
+    }
+  } catch (err) {
+    dom.logOutput.textContent = `Could not load logs for ${agentId}: ${err.message}`;
+  }
+}
+
+function openLogsForAgent(agentId) {
+  selectedLogAgent = agentId;
+  if (dom.logAgentSelect) dom.logAgentSelect.value = agentId;
+  switchTab("logs");
+  pollAgentLogs(agentId);
+  if (logPollHandle) clearInterval(logPollHandle);
+  logPollHandle = setInterval(() => {
+    if (activeTab === "logs" && selectedLogAgent) {
+      pollAgentLogs(selectedLogAgent);
+    }
+  }, 1300);
 }
 
 function connectWS() {
@@ -293,95 +777,349 @@ function connectWS() {
 
   ws.onopen = () => {
     reconnectDelay = 800;
-    wsStatus.textContent = "LIVE";
-    wsStatus.className = "live";
+    if (dom.wsStatus) {
+      dom.wsStatus.textContent = "LIVE";
+      dom.wsStatus.className = "pill pill-ok";
+    }
   };
 
-  ws.onmessage = (ev) => handleWsPayload(ev.data);
+  ws.onmessage = (ev) => {
+    if (paused) return;
+    let msg;
+    try {
+      msg = JSON.parse(ev.data);
+    } catch {
+      return;
+    }
+    if (msg.type === "SNAPSHOT" && msg.data) {
+      liveEvents = (msg.data.events || []).slice();
+      renderSnapshot(msg.data);
+    } else if (msg.type === "BUS_EVENT") {
+      const e = msg.event || msg.data;
+      if (e) pushEventHandler(e);
+    } else if (msg.type === "STATE_UPDATE" && msg.data) {
+      renderSnapshot(msg.data);
+    }
+  };
 
   ws.onclose = () => {
-    wsStatus.textContent = "RECONNECTING";
-    wsStatus.className = "reconnecting";
+    if (dom.wsStatus) {
+      dom.wsStatus.textContent = "RECONNECTING";
+      dom.wsStatus.className = "pill pill-warn";
+    }
     setTimeout(connectWS, reconnectDelay);
-    reconnectDelay = Math.min(15000, Math.floor(reconnectDelay * 1.6));
+    reconnectDelay = Math.min(12000, Math.floor(reconnectDelay * 1.5));
   };
 }
 
-function showInspector(node) {
-  inspector.classList.add("open");
-  inspectorBody.innerHTML = `
-    <div class="insp-row"><span class="insp-k">Kind</span><span class="insp-v">${escapeHtml(node.kind)}</span></div>
-    <div class="insp-row"><span class="insp-k">ID</span><span class="insp-v">${escapeHtml(node.id)}</span></div>
-    <div class="insp-row"><span class="insp-k">MESI State</span><span class="insp-v"><span class="mesi-pill ${escapeHtml(node.state)}">${escapeHtml(node.state)}</span></span></div>
-    <pre class="diff-preview">${escapeHtml(JSON.stringify(node.data, null, 2))}</pre>
-  `;
-}
+function bindEvents() {
+  dom.viewTabs.forEach((btn) => {
+    btn.addEventListener("click", () => switchTab(btn.dataset.tab || "graph"));
+  });
 
-async function initMissionControl() {
-  canvas = new MesiBusCanvas(busCanvasEl, showInspector);
+  dom.countDec?.addEventListener("click", () => setAgentCount((parseInt(dom.agentCountInput?.value || "3", 10) || 3) - 1));
+  dom.countInc?.addEventListener("click", () => setAgentCount((parseInt(dom.agentCountInput?.value || "3", 10) || 3) + 1));
+  dom.agentCountInput?.addEventListener("change", () => setAgentCount(dom.agentCountInput.value));
+  dom.countChips.forEach((c) => c.addEventListener("click", () => setAgentCount(c.dataset.count)));
 
-  try {
-    const resp = await fetch("/api/snapshot");
-    if (resp.ok) {
-      const snap = await resp.json();
-      liveEvents = (snap.events || []).slice();
+  dom.btnCheckRepo?.addEventListener("click", checkRepo);
+  dom.repoPresets?.addEventListener("click", (ev) => {
+    const btn = ev.target.closest(".repo-preset");
+    if (!btn || !dom.repoDirInput) return;
+    dom.repoDirInput.value = btn.dataset.repo || "";
+    checkRepo();
+  });
+
+  dom.modelSelect?.addEventListener("change", () => {
+    const val = dom.modelSelect.value;
+    dom.agentSlots?.querySelectorAll(".slot-model").forEach((sel) => {
+      sel.value = val;
+    });
+  });
+
+  dom.btnLaunchFleet?.addEventListener("click", async () => {
+    const repo_dir = dom.repoDirInput?.value.trim() || "";
+    const count = Math.max(1, Math.min(8, parseInt(dom.agentCountInput?.value || "3", 10) || 3));
+    const model = dom.modelSelect?.value || configModels[0];
+    const timeout_secs = parseInt(dom.timeoutInput?.value || "300", 10) || 300;
+    const shared_goal = dom.sharedGoalInput?.value.trim() || "";
+    const auto_setup_config = Boolean(dom.autoInitCheck?.checked);
+    const restart_watcher = Boolean(dom.restartWatcherCheck?.checked);
+
+    const agents = Array.from(dom.agentSlots?.querySelectorAll(".agent-slot") || []).map((card, i) => ({
+      agent_id: card.querySelector(".slot-id")?.value.trim() || `agent-${i + 1}`,
+      model: card.querySelector(".slot-model")?.value || model,
+      role: card.querySelector(".slot-role")?.value.trim() || "",
+      prompt: card.querySelector(".slot-prompt")?.value.trim() || "",
+    }));
+
+    dom.btnLaunchFleet.disabled = true;
+    setFeedback(`Launching ${count} agent(s)...`);
+    try {
+      const res = await apiPost("/api/agents/launch", {
+        repo_dir,
+        count,
+        model,
+        timeout_secs,
+        shared_goal,
+        auto_setup_config,
+        restart_watcher,
+        agents,
+      });
+      const okCount = (res.launched || []).length;
+      const errTxt = res.errors && res.errors.length ? ` · Errors: ${res.errors.join("; ")}` : "";
+      setFeedback(`Started ${okCount} agent(s): ${(res.launched || []).join(", ")}${errTxt}`, okCount > 0 ? "ok" : "err");
+      const snap = await apiGet("/api/snapshot");
       renderSnapshot(snap);
-      renderFeed();
+    } catch (err) {
+      setFeedback(`Launch failed: ${err.message}`, "err");
+    } finally {
+      dom.btnLaunchFleet.disabled = false;
     }
-  } catch {
-    // WebSocket will hydrate once connected
-  }
-
-  connectWS();
-  setInterval(renderLeasesAndMatrix, 100);
-  setInterval(updateSparkline, 1000);
-
-  btnSimulate.addEventListener("click", async () => {
-    await fetch("/api/simulate", { method: "POST" });
   });
 
-  btnPause.addEventListener("click", () => {
+  // Event delegation on Fleet Roster cards
+  dom.fleetRoster?.addEventListener("click", async (ev) => {
+    const logsBtn = ev.target.closest(".roster-logs");
+    if (logsBtn) {
+      openLogsForAgent(logsBtn.dataset.id || "");
+      return;
+    }
+    const stopBtn = ev.target.closest(".roster-stop");
+    if (stopBtn) {
+      const aid = stopBtn.dataset.id || "";
+      stopBtn.disabled = true;
+      try {
+        await apiPost(`/api/agents/${encodeURIComponent(aid)}/stop`);
+        const snap = await apiGet("/api/snapshot");
+        renderSnapshot(snap);
+      } catch (err) {
+        setFeedback(`Stop failed: ${err.message}`, "err");
+      }
+      return;
+    }
+    const relaunchBtn = ev.target.closest(".roster-relaunch");
+    if (relaunchBtn) {
+      const aid = relaunchBtn.dataset.id || "";
+      const prev = (currentSnapshot.managed_agents || []).find((m) => m.id === aid);
+      try {
+        await apiPost("/api/agents/launch", {
+          repo_dir: prev?.repo_dir || dom.repoDirInput?.value.trim() || "",
+          count: 1,
+          model: prev?.model || dom.modelSelect?.value || configModels[0],
+          timeout_secs: prev?.timeout_secs || parseInt(dom.timeoutInput?.value || "300", 10) || 300,
+          shared_goal: dom.sharedGoalInput?.value.trim() || "",
+          auto_setup_config: Boolean(dom.autoInitCheck?.checked),
+          restart_watcher: false,
+          agents: [
+            {
+              agent_id: aid,
+              model: prev?.model || dom.modelSelect?.value || configModels[0],
+              role: prev?.role || "",
+              prompt: prev?.prompt || "",
+            },
+          ],
+        });
+        const snap = await apiGet("/api/snapshot");
+        renderSnapshot(snap);
+      } catch (err) {
+        setFeedback(`Relaunch failed: ${err.message}`, "err");
+      }
+      return;
+    }
+    const inspBtn = ev.target.closest(".roster-inspect");
+    if (inspBtn) {
+      const aid = inspBtn.dataset.id || "";
+      const ag = (currentSnapshot.agents || []).find((a) => a.id === aid) || { id: aid };
+      showInspector({ kind: "agent", id: aid, mesi: ag.state === "exclusive" ? "E" : "S", data: ag });
+    }
+  });
+
+  // Inspector action delegation
+  dom.inspectorBody?.addEventListener("click", async (ev) => {
+    const logsBtn = ev.target.closest(".insp-logs");
+    if (logsBtn) openLogsForAgent(logsBtn.dataset.id || "");
+    const stopBtn = ev.target.closest(".insp-stop");
+    if (stopBtn) {
+      await apiPost(`/api/agents/${encodeURIComponent(stopBtn.dataset.id || "")}/stop`);
+      const snap = await apiGet("/api/snapshot");
+      renderSnapshot(snap);
+    }
+  });
+
+  dom.btnStopAll?.addEventListener("click", async () => {
+    try {
+      const res = await apiPost("/api/agents/stop-all");
+      setFeedback(`Stopped ${(res.stopped || []).length} running agent(s).`, "ok");
+      const snap = await apiGet("/api/snapshot");
+      renderSnapshot(snap);
+    } catch (err) {
+      setFeedback(`Stop All error: ${err.message}`, "err");
+    }
+  });
+
+  dom.btnRestartWatcher?.addEventListener("click", async () => {
+    try {
+      const res = await apiPost("/api/watcher/restart", {
+        repo_dir: dom.repoDirInput?.value.trim() || "",
+      });
+      setFeedback(`AST Watcher synced on ${res.repo_dir} (pid ${res.pid})`, "ok");
+      const snap = await apiGet("/api/snapshot");
+      renderSnapshot(snap);
+    } catch (err) {
+      setFeedback(`Watcher error: ${err.message}`, "err");
+    }
+  });
+
+  dom.btnSimulate?.addEventListener("click", async () => {
+    await apiPost("/api/simulate");
+  });
+
+  dom.btnResetBus?.addEventListener("click", async () => {
+    try {
+      await apiPost("/api/bus/reset", { keep_symbols: true, clear_roster: true });
+      liveEvents = [];
+      eventTimestamps = [];
+      updateSparkline();
+      const snap = await apiGet("/api/snapshot");
+      renderSnapshot(snap);
+      setFeedback("Bus events, leases, and WAL facts cleared (symbols preserved).", "ok");
+    } catch (err) {
+      setFeedback(`Reset failed: ${err.message}`, "err");
+    }
+  });
+
+  dom.btnPause?.addEventListener("click", () => {
     paused = !paused;
-    btnPause.textContent = paused ? "Resume Stream" : "Pause Stream";
-    btnPause.classList.toggle("active", paused);
+    dom.btnPause.textContent = paused ? "Resume" : "Pause";
+    dom.btnPause.classList.toggle("active", paused);
   });
 
-  btnClear.addEventListener("click", () => {
+  dom.btnClear?.addEventListener("click", () => {
     liveEvents = [];
     eventTimestamps = [];
     updateSparkline();
+    renderPeerDialogues();
     renderFeed();
   });
 
-  filterChips.addEventListener("click", (ev) => {
-    const btn = ev.target.closest(".chip");
-    if (!btn) return;
-    activeTypeFilter = btn.dataset.filter || "ALL";
-    filterChips.querySelectorAll(".chip").forEach((c) => c.classList.toggle("active", c === btn));
+  dom.toggleShowFiles?.addEventListener("click", () => {
+    showFiles = !showFiles;
+    dom.toggleShowFiles.textContent = showFiles ? "Files: ON" : "Files: OFF";
+    dom.toggleShowFiles.classList.toggle("active", showFiles);
+    if (busCanvas) busCanvas.setShowFiles(showFiles);
+  });
+
+  dom.commsPairFilter?.addEventListener("change", renderPeerDialogues);
+
+  dom.logAgentSelect?.addEventListener("change", () => {
+    if (dom.logAgentSelect.value) openLogsForAgent(dom.logAgentSelect.value);
+  });
+  dom.btnLogRefresh?.addEventListener("click", () => {
+    if (selectedLogAgent) pollAgentLogs(selectedLogAgent);
+  });
+  dom.logAutoscroll?.addEventListener("click", () => {
+    autoScrollLogs = !autoScrollLogs;
+    dom.logAutoscroll.textContent = autoScrollLogs ? "Auto-scroll: ON" : "Auto-scroll: OFF";
+    dom.logAutoscroll.classList.toggle("active", autoScrollLogs);
+  });
+  dom.btnLogStopAgent?.addEventListener("click", async () => {
+    if (!selectedLogAgent) return;
+    await apiPost(`/api/agents/${encodeURIComponent(selectedLogAgent)}/stop`);
+    pollAgentLogs(selectedLogAgent);
+    const snap = await apiGet("/api/snapshot");
+    renderSnapshot(snap);
+  });
+
+  dom.filterChips?.addEventListener("click", (ev) => {
+    const chip = ev.target.closest(".chip");
+    if (!chip) return;
+    activeTypeFilter = chip.dataset.filter || "ALL";
+    dom.filterChips.querySelectorAll(".chip").forEach((c) => c.classList.toggle("active", c === chip));
     renderFeed();
   });
 
-  agentFilter.addEventListener("change", () => {
-    activeAgentFilter = agentFilter.value || "ALL";
+  dom.agentFilter?.addEventListener("change", () => {
+    activeAgentFilter = dom.agentFilter.value || "ALL";
     renderFeed();
   });
 
-  tabWal.addEventListener("click", () => {
-    tabWal.classList.add("active");
-    tabTomb.classList.remove("active");
-    vaultWal.hidden = false;
-    vaultTomb.hidden = true;
+  dom.tabWal?.addEventListener("click", () => {
+    dom.tabWal.classList.add("active");
+    dom.tabTomb?.classList.remove("active");
+    if (dom.vaultWal) dom.vaultWal.hidden = false;
+    if (dom.vaultTomb) dom.vaultTomb.hidden = true;
   });
 
-  tabTomb.addEventListener("click", () => {
-    tabTomb.classList.add("active");
-    tabWal.classList.remove("active");
-    vaultTomb.hidden = false;
-    vaultWal.hidden = true;
+  dom.tabTomb?.addEventListener("click", () => {
+    dom.tabTomb.classList.add("active");
+    dom.tabWal?.classList.remove("active");
+    if (dom.vaultTomb) dom.vaultTomb.hidden = false;
+    if (dom.vaultWal) dom.vaultWal.hidden = true;
   });
 
-  inspectorOpen.addEventListener("click", () => inspector.classList.add("open"));
-  inspectorClose.addEventListener("click", () => inspector.classList.remove("open"));
+  dom.inspectorOpen?.addEventListener("click", () => dom.inspector?.classList.toggle("open"));
+  dom.inspectorClose?.addEventListener("click", () => dom.inspector?.classList.remove("open"));
+}
+
+async function initMissionControl() {
+  busCanvas = new MesiBusCanvas(dom.busCanvas, showInspector);
+  seqRenderer = new SequenceTimelineRenderer(dom.sequenceCanvas, (item) => showInspector(item));
+
+  bindEvents();
+
+  try {
+    const cfg = await apiGet("/api/config");
+    if (Array.isArray(cfg.models) && cfg.models.length > 0) {
+      configModels = cfg.models;
+    }
+    if (dom.modelSelect) {
+      dom.modelSelect.innerHTML = configModels
+        .map((m) => `<option value="${escapeHtml(m)}">${escapeHtml(m)}</option>`)
+        .join("");
+    }
+    if (dom.repoDirInput && cfg.default_repo) {
+      dom.repoDirInput.value = cfg.default_repo;
+    }
+    if (dom.repoPresets && Array.isArray(cfg.presets) && cfg.presets.length > 0) {
+      dom.repoPresets.innerHTML = cfg.presets
+        .map(
+          (p) =>
+            `<button class="repo-preset chip-btn" data-repo="${escapeHtml(p.path)}" type="button">${escapeHtml(p.label)}</button>`,
+        )
+        .join("");
+    }
+    await checkRepo();
+  } catch (err) {
+    setFeedback(`Config init error: ${err.message}`, "err");
+  }
+
+  setAgentCount(3);
+
+  try {
+    const snap = await apiGet("/api/snapshot");
+    liveEvents = (snap.events || []).slice();
+    renderSnapshot(snap);
+  } catch {
+    // WebSocket will hydrate
+  }
+
+  connectWS();
+
+  // Single clean 1s ticker for live clocks, lease TTL bars, and sparkline
+  setInterval(() => {
+    const nowSec = Date.now() / 1000;
+    dom.fleetRoster?.querySelectorAll(".agent-card.running").forEach((card) => {
+      const aid = card.dataset.agentId;
+      const mgr = (currentSnapshot.managed_agents || []).find((m) => m.id === aid);
+      const clock = card.querySelector(".elapsed-clock");
+      if (mgr && mgr.started_at && clock) {
+        clock.textContent = formatDuration(nowSec - mgr.started_at);
+      }
+    });
+    if (activeTab === "vault") renderLeasesAndVault();
+    updateSparkline();
+  }, 1000);
 }
 
 initMissionControl();

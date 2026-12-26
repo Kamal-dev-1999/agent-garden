@@ -3,109 +3,285 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>MESI-MCP Mission Control</title>
+  <title>MESI-Bus // Multi-Agent Swarm Studio</title>
   <link rel="stylesheet" href="/static/styles.css" />
 </head>
 <body>
   <div id="app">
+    <!-- Top Command Bar -->
     <header id="topbar">
-      <div class="brand-chip">
-        <span class="brand-led"></span>
-        <span>MESI-BUS // SILICON DIE MONITOR</span>
+      <div class="brand-group">
+        <div id="brand-chip" class="brand-chip">
+          <span class="brand-led"></span>
+          <span>MESI-BUS STUDIO</span>
+        </div>
+        <div class="repo-status-group">
+          <span id="repo-pill" class="pill pill-muted" title="Active target repository">no repo</span>
+          <span id="watcher-badge" class="pill pill-off">
+            <span class="status-dot"></span>
+            <span>WATCHER</span>
+            <strong id="watcher-status">offline</strong>
+          </span>
+          <button id="btn-restart-watcher" class="btn btn-xs btn-ghost" type="button" title="Start or sync AST Watcher with target repo">Sync Watcher</button>
+        </div>
       </div>
-      <span id="ws-status" class="reconnecting">RECONNECTING</span>
-      <span class="telem-stat"><span class="telem-label">AGENTS</span><span id="active-agents">0</span></span>
-      <canvas id="events-sparkline" width="110" height="24"></canvas>
-      <span class="telem-stat"><span class="telem-label">EVENTS/MIN</span><span id="events-per-min">0</span></span>
+
+      <div class="telemetry-group">
+        <span id="ws-status" class="pill pill-warn">RECONNECTING</span>
+        <div class="metric-chip">
+          <span class="metric-label">RUNNING</span>
+          <strong id="running-count" class="metric-value accent-cyan">0</strong>
+        </div>
+        <div class="metric-chip">
+          <span class="metric-label">PEERS</span>
+          <strong id="active-agents" class="metric-value">0</strong>
+        </div>
+        <div class="metric-chip">
+          <span class="metric-label">EVT/MIN</span>
+          <strong id="events-per-min" class="metric-value">0</strong>
+        </div>
+        <canvas id="events-sparkline" width="96" height="24" title="Events per minute sparkline"></canvas>
+      </div>
+
       <div class="topbar-actions">
-        <button id="btn-simulate" class="btn btn-sim" type="button">&#9889; Simulate Live Bus</button>
-        <button id="btn-pause" class="btn" type="button">Pause Stream</button>
-        <button id="btn-clear" class="btn" type="button">Clear</button>
+        <button id="btn-stop-all" class="btn btn-sm btn-danger" type="button">Stop All</button>
+        <button id="btn-simulate" class="btn btn-sm btn-accent-outline" type="button">&#9889; Simulate</button>
+        <button id="btn-reset-bus" class="btn btn-sm btn-warn-outline" type="button">Reset Bus</button>
+        <button id="btn-pause" class="btn btn-sm btn-ghost" type="button">Pause</button>
+        <button id="btn-clear" class="btn btn-sm btn-ghost" type="button">Clear</button>
       </div>
     </header>
 
-    <main id="main">
-      <div id="viewport">
-        <canvas id="bus-canvas"></canvas>
-        <div class="viewport-hud">
-          <span class="hud-pill">COHERENCY DIE // LIVE</span>
-          <span id="symbol-counter" class="hud-pill">0 SYMBOLS</span>
+    <!-- Left Sidebar: Fleet Configurator & Active Agent Control Panel -->
+    <aside id="fleet-sidebar">
+      <section class="panel-card launch-panel">
+        <div class="section-header">
+          <span class="section-title">Swarm Launcher</span>
+          <span id="agent-slots-summary" class="pill pill-info">3 agents</span>
         </div>
-        <div class="legend-strip">
-          <span class="legend-item"><i class="led-dot led-m"></i>M Modified</span>
-          <span class="legend-item"><i class="led-dot led-e"></i>E Exclusive</span>
-          <span class="legend-item"><i class="led-dot led-s"></i>S Shared</span>
-          <span class="legend-item"><i class="led-dot led-i"></i>I Invalidated</span>
+
+        <div class="field-group">
+          <label class="field-label" for="repo-dir-input">Target Workspace</label>
+          <div class="input-row">
+            <input id="repo-dir-input" class="input" type="text" placeholder="D:/Downloads/ShareIt" />
+            <button id="btn-check-repo" class="btn btn-sm btn-ghost" type="button">Check</button>
+          </div>
+          <div id="repo-presets" class="preset-row">
+            <button class="repo-preset chip-btn" data-repo="D:/Downloads/ShareIt" type="button">ShareIt</button>
+            <button class="repo-preset chip-btn" data-repo="D:/Downloads/Agent-Connect/mesi-mcp" type="button">mesi-mcp</button>
+          </div>
+          <div id="repo-status-badge" class="repo-badge neutral">Not checked yet</div>
         </div>
-        <button id="inspector-open" class="btn" type="button">Inspect &#9656;</button>
-        <aside id="inspector">
-          <div class="inspector-head">
-            <span>Silicon Node Inspector</span>
-            <button id="inspector-close" class="btn" type="button">&#10005;</button>
+
+        <div class="field-group">
+          <div class="field-label-row">
+            <label class="field-label" for="agent-count-input">Agents to Launch</label>
+            <div class="quick-counts">
+              <button class="count-chip chip-btn" data-count="1" type="button">1</button>
+              <button class="count-chip chip-btn" data-count="2" type="button">2</button>
+              <button class="count-chip chip-btn active" data-count="3" type="button">3</button>
+              <button class="count-chip chip-btn" data-count="5" type="button">5</button>
+              <button class="count-chip chip-btn" data-count="8" type="button">8</button>
+            </div>
           </div>
-          <div id="inspector-body">
-            <p class="empty-note">Click any Agent core or Cache-Line node on the die.</p>
+          <div class="stepper">
+            <button id="count-dec" class="stepper-btn" type="button">&minus;</button>
+            <input id="agent-count-input" class="input stepper-input" type="number" value="3" min="1" max="8" />
+            <button id="count-inc" class="stepper-btn" type="button">+</button>
           </div>
-        </aside>
+        </div>
+
+        <div class="two-col">
+          <div class="field-group">
+            <label class="field-label" for="model-select">Default Model</label>
+            <select id="model-select" class="input select-input"></select>
+          </div>
+          <div class="field-group">
+            <label class="field-label" for="timeout-input">Timeout (s)</label>
+            <input id="timeout-input" class="input" type="number" value="300" min="30" max="1800" />
+          </div>
+        </div>
+
+        <div class="field-group">
+          <label class="field-label" for="shared-goal-input">Swarm Objective <span class="muted">(optional)</span></label>
+          <textarea id="shared-goal-input" class="input textarea-sm" rows="2" placeholder="Leave blank so agents autonomously inspect the repo &amp; claim non-overlapping tasks over mesi-bus..."></textarea>
+        </div>
+
+        <div class="toggle-row">
+          <label class="checkbox-label">
+            <input id="auto-init-check" type="checkbox" checked />
+            <span>Auto-init MCP config</span>
+          </label>
+          <label class="checkbox-label">
+            <input id="restart-watcher-check" type="checkbox" checked />
+            <span>Sync AST watcher</span>
+          </label>
+        </div>
+
+        <details class="slots-accordion">
+          <summary>Customize Individual Agent Slots</summary>
+          <div id="agent-slots" class="agent-slots"></div>
+        </details>
+
+        <button id="btn-launch-fleet" class="btn btn-primary btn-block" type="button">&#9654; Launch 3 Agents</button>
+        <div id="launch-feedback" class="launch-feedback" aria-live="polite"></div>
+      </section>
+
+      <section class="panel-card roster-panel">
+        <div class="section-header">
+          <span class="section-title">Agent Control Panel</span>
+          <span id="roster-summary" class="pill pill-muted">0 active</span>
+        </div>
+        <div id="fleet-roster" class="fleet-roster">
+          <div class="empty-note">Configure count above and click Launch, or run agents via CLI.</div>
+        </div>
+      </section>
+    </aside>
+
+    <!-- Center Workspace: Interactive Visualizations & Consoles -->
+    <main id="workspace">
+      <div class="workspace-bar">
+        <div class="view-tabs" role="tablist">
+          <button class="view-tab active" data-tab="graph" type="button">Communication Graph</button>
+          <button class="view-tab" data-tab="comms" type="button">Peer Sequence &amp; Threads</button>
+          <button class="view-tab" data-tab="logs" type="button">Live Console</button>
+          <button class="view-tab" data-tab="vault" type="button">Locks &amp; WAL Vault</button>
+        </div>
+        <div class="workspace-meta">
+          <span id="symbol-counter" class="pill pill-muted">0 SYMBOLS</span>
+          <span id="comms-stats-pill" class="pill pill-info">0 msgs</span>
+          <button id="toggle-show-files" class="btn btn-xs btn-ghost active" type="button">Files: ON</button>
+        </div>
       </div>
+
+      <!-- Tab 1: Interactive Agent-to-Agent Communication Graph -->
+      <section id="tab-graph" class="tab-pane active">
+        <div class="canvas-stage">
+          <canvas id="bus-canvas"></canvas>
+          <div class="graph-legend">
+            <span class="legend-item"><i class="dot dot-running"></i>Running</span>
+            <span class="legend-item"><i class="dot dot-guidance"></i>Guidance / Handoff</span>
+            <span class="legend-item"><i class="dot dot-intent"></i>Exclusive Lease (E)</span>
+            <span class="legend-item"><i class="dot dot-shared"></i>Shared Read (S)</span>
+            <span class="legend-item"><i class="dot dot-invalid"></i>AST / Conflict (I)</span>
+          </div>
+          <div class="graph-hint">Click any Agent node, Communication link, or File card to inspect</div>
+        </div>
+      </section>
+
+      <!-- Tab 2: Dedicated Peer-to-Peer Sequence Diagram & Conversations -->
+      <section id="tab-comms" class="tab-pane" hidden>
+        <div class="comms-split">
+          <div class="sequence-box">
+            <div class="subpanel-head">
+              <span>Agent-to-Agent Sequence Diagram</span>
+              <select id="comms-pair-filter" class="input select-xs">
+                <option value="ALL">All Agents &amp; Peers</option>
+              </select>
+            </div>
+            <div class="sequence-canvas-wrap">
+              <canvas id="sequence-canvas"></canvas>
+            </div>
+          </div>
+          <div class="threads-box">
+            <div class="subpanel-head">
+              <span>Inter-Agent Dialogue &amp; Handoffs</span>
+              <span id="comms-thread-count" class="muted">0 messages</span>
+            </div>
+            <div id="comms-threads" class="comms-threads"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Tab 3: Live Process Console / Log Tail -->
+      <section id="tab-logs" class="tab-pane" hidden>
+        <div class="logs-toolbar">
+          <select id="log-agent-select" class="input select-input">
+            <option value="">Select a launched agent...</option>
+          </select>
+          <button id="btn-log-refresh" class="btn btn-sm btn-ghost" type="button">Refresh</button>
+          <button id="log-autoscroll" class="btn btn-sm btn-ghost active" type="button">Auto-scroll: ON</button>
+          <button id="btn-log-stop-agent" class="btn btn-sm btn-danger" type="button">Stop Agent</button>
+        </div>
+        <pre id="log-output" class="log-output">Select a launched agent from the roster or dropdown to view live output.</pre>
+      </section>
+
+      <!-- Tab 4: Active Leases, Cache-Line Matrix, WAL & Tombstones -->
+      <section id="tab-vault" class="tab-pane" hidden>
+        <div class="vault-grid">
+          <div class="vault-card">
+            <div class="subpanel-head">
+              <span>Active Write Leases &amp; Cache-Line Matrix</span>
+              <span id="lease-count" class="pill pill-info">0 leases</span>
+            </div>
+            <div class="vault-scroll">
+              <div id="lease-list"></div>
+              <div id="cache-matrix"></div>
+            </div>
+          </div>
+          <div class="vault-card">
+            <div class="subpanel-head">
+              <span>SQLite Cold Plane</span>
+              <div class="vault-tabs">
+                <button id="tab-wal" class="vault-tab active" type="button">WAL Invariants</button>
+                <button id="tab-tomb" class="vault-tab" type="button">Tombstones</button>
+              </div>
+            </div>
+            <div class="vault-scroll">
+              <div id="vault-wal">
+                <table id="wal-table">
+                  <thead>
+                    <tr><th>KEY</th><th>CONTRACT / VALUE</th><th>AUTHOR</th></tr>
+                  </thead>
+                  <tbody></tbody>
+                </table>
+              </div>
+              <div id="vault-tomb" hidden>
+                <div id="tombstone-cards"></div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
     </main>
 
+    <!-- Right Rail: Real-Time Signal Stream & Contextual Inspector -->
     <aside id="scope-rail">
-      <div class="panel-head">
-        <span>Signal Oscilloscope</span>
-        <span id="rail-count">0 events</span>
+      <div class="section-header rail-head">
+        <span class="section-title">Live Signal Stream</span>
+        <div class="rail-actions">
+          <span id="rail-count" class="muted">0 events</span>
+          <button id="inspector-open" class="btn btn-xs btn-ghost" type="button">Inspector</button>
+        </div>
       </div>
-      <div id="filter-chips">
+
+      <div id="filter-chips" class="filter-chips">
         <button class="chip active" data-filter="ALL" type="button">ALL</button>
-        <button class="chip" data-filter="INTENT" type="button">INTENT</button>
         <button class="chip" data-filter="GUIDANCE" type="button">GUIDANCE</button>
-        <button class="chip" data-filter="AST_SIG_CHANGED" type="button">AST_SIG_CHANGED</button>
-        <button class="chip" data-filter="MESI_INVALIDATE" type="button">MESI_INVALIDATE</button>
+        <button class="chip" data-filter="INTENT" type="button">INTENT</button>
+        <button class="chip" data-filter="AST_SIG_CHANGED" type="button">AST_DIFF</button>
         <button class="chip" data-filter="TOMBSTONE" type="button">TOMBSTONE</button>
       </div>
+
       <div class="agent-filter-row">
-        <select id="agent-filter">
+        <select id="agent-filter" class="input select-xs">
           <option value="ALL">ALL AGENTS</option>
         </select>
       </div>
-      <div id="feed"></div>
+
+      <div id="feed" class="feed-list"></div>
+
+      <!-- Slide-over Node / Comms Inspector -->
+      <div id="inspector" class="inspector">
+        <div class="inspector-head">
+          <span id="inspector-title">Inspector</span>
+          <button id="inspector-close" class="btn btn-xs btn-ghost" type="button">&#10005;</button>
+        </div>
+        <div id="inspector-body" class="inspector-body">
+          <p class="empty-note">Click any Agent node, Communication edge, or File card to inspect live messages, leases, and actions.</p>
+        </div>
+      </div>
     </aside>
-
-    <footer id="dock">
-      <section id="leases-pane">
-        <div class="panel-head">
-          <span>Active Leases &amp; Cache-Line Matrix</span>
-          <span id="lease-count">0 leases</span>
-        </div>
-        <div class="dock-scroll">
-          <div id="lease-list"></div>
-          <div id="cache-matrix"></div>
-        </div>
-      </section>
-
-      <section id="vault-pane">
-        <div class="panel-head">
-          <span>SQLite Cold Plane Vault</span>
-          <div class="vault-tabs">
-            <button id="tab-wal" class="vault-tab active" type="button">WAL_INVARIANTS</button>
-            <button id="tab-tomb" class="vault-tab" type="button">TOMBSTONES</button>
-          </div>
-        </div>
-        <div class="dock-scroll">
-          <div id="vault-wal" class="vault-pane">
-            <table id="wal-table">
-              <thead>
-                <tr><th>KEY</th><th>VALUE</th><th>AUTHOR</th></tr>
-              </thead>
-              <tbody></tbody>
-            </table>
-          </div>
-          <div id="vault-tomb" class="vault-pane" hidden>
-            <div id="tombstone-cards"></div>
-          </div>
-        </div>
-      </section>
-    </footer>
   </div>
 
   <script type="module" src="/static/app.js"></script>
