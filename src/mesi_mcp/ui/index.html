@@ -1,0 +1,113 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>MESI-MCP Mission Control</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div id="app">
+    <header id="topbar">
+      <div class="brand-chip">
+        <span class="brand-led"></span>
+        <span>MESI-BUS // SILICON DIE MONITOR</span>
+      </div>
+      <span id="ws-status" class="reconnecting">RECONNECTING</span>
+      <span class="telem-stat"><span class="telem-label">AGENTS</span><span id="active-agents">0</span></span>
+      <canvas id="events-sparkline" width="110" height="24"></canvas>
+      <span class="telem-stat"><span class="telem-label">EVENTS/MIN</span><span id="events-per-min">0</span></span>
+      <div class="topbar-actions">
+        <button id="btn-simulate" class="btn btn-sim" type="button">&#9889; Simulate Live Bus</button>
+        <button id="btn-pause" class="btn" type="button">Pause Stream</button>
+        <button id="btn-clear" class="btn" type="button">Clear</button>
+      </div>
+    </header>
+
+    <main id="main">
+      <div id="viewport">
+        <canvas id="bus-canvas"></canvas>
+        <div class="viewport-hud">
+          <span class="hud-pill">COHERENCY DIE // LIVE</span>
+          <span id="symbol-counter" class="hud-pill">0 SYMBOLS</span>
+        </div>
+        <div class="legend-strip">
+          <span class="legend-item"><i class="led-dot led-m"></i>M Modified</span>
+          <span class="legend-item"><i class="led-dot led-e"></i>E Exclusive</span>
+          <span class="legend-item"><i class="led-dot led-s"></i>S Shared</span>
+          <span class="legend-item"><i class="led-dot led-i"></i>I Invalidated</span>
+        </div>
+        <button id="inspector-open" class="btn" type="button">Inspect &#9656;</button>
+        <aside id="inspector">
+          <div class="inspector-head">
+            <span>Silicon Node Inspector</span>
+            <button id="inspector-close" class="btn" type="button">&#10005;</button>
+          </div>
+          <div id="inspector-body">
+            <p class="empty-note">Click any Agent core or Cache-Line node on the die.</p>
+          </div>
+        </aside>
+      </div>
+    </main>
+
+    <aside id="scope-rail">
+      <div class="panel-head">
+        <span>Signal Oscilloscope</span>
+        <span id="rail-count">0 events</span>
+      </div>
+      <div id="filter-chips">
+        <button class="chip active" data-filter="ALL" type="button">ALL</button>
+        <button class="chip" data-filter="INTENT" type="button">INTENT</button>
+        <button class="chip" data-filter="GUIDANCE" type="button">GUIDANCE</button>
+        <button class="chip" data-filter="AST_SIG_CHANGED" type="button">AST_SIG_CHANGED</button>
+        <button class="chip" data-filter="MESI_INVALIDATE" type="button">MESI_INVALIDATE</button>
+        <button class="chip" data-filter="TOMBSTONE" type="button">TOMBSTONE</button>
+      </div>
+      <div class="agent-filter-row">
+        <select id="agent-filter">
+          <option value="ALL">ALL AGENTS</option>
+        </select>
+      </div>
+      <div id="feed"></div>
+    </aside>
+
+    <footer id="dock">
+      <section id="leases-pane">
+        <div class="panel-head">
+          <span>Active Leases &amp; Cache-Line Matrix</span>
+          <span id="lease-count">0 leases</span>
+        </div>
+        <div class="dock-scroll">
+          <div id="lease-list"></div>
+          <div id="cache-matrix"></div>
+        </div>
+      </section>
+
+      <section id="vault-pane">
+        <div class="panel-head">
+          <span>SQLite Cold Plane Vault</span>
+          <div class="vault-tabs">
+            <button id="tab-wal" class="vault-tab active" type="button">WAL_INVARIANTS</button>
+            <button id="tab-tomb" class="vault-tab" type="button">TOMBSTONES</button>
+          </div>
+        </div>
+        <div class="dock-scroll">
+          <div id="vault-wal" class="vault-pane">
+            <table id="wal-table">
+              <thead>
+                <tr><th>KEY</th><th>VALUE</th><th>AUTHOR</th></tr>
+              </thead>
+              <tbody></tbody>
+            </table>
+          </div>
+          <div id="vault-tomb" class="vault-pane" hidden>
+            <div id="tombstone-cards"></div>
+          </div>
+        </div>
+      </section>
+    </footer>
+  </div>
+
+  <script type="module" src="/static/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,33 @@
+[project]
+name = "mesi-mcp"
+version = "0.1.0"
+description = "MESI-MCP: lightweight local-first coordination layer for heterogeneous AI coding agents"
+authors = [
+    { name = "kamal-dev-1999", email = "kamaltripathi1431@gmail.com" }
+]
+requires-python = ">=3.11"
+dependencies = [
+    "watchfiles",
+    "tree-sitter",
+    "tree-sitter-language-pack",
+    "redis[hiredis]",
+    "fastapi>=0.168.5",
+    "uvicorn>=0.58.0",
+    "websockets>=17.4",
+]
+
+[project.scripts]
+mesi-mcp = "mesi_mcp:main"
+
+[build-system]
+requires = ["uv_build>=0.12.22,<0.13.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+    "pytest-asyncio>=1.5.0",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0.0", "pytest-asyncio>=0.23.0"]

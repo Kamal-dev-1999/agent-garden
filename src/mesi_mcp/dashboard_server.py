@@ -1,0 +1,575 @@
+"""FastAPI + WebSocket Mission Control telemetry server for MESI-Bus."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import os
+import sqlite3
+import time
+from pathlib import Path
+from typing import Any
+
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+import redis.asyncio as redis
+import uvicorn
+
+# ---------------------------------------------------------------------------
+# Configuration
+# ---------------------------------------------------------------------------
+
+REPO_ROOT = Path(__file__).resolve().parent.parent.parent
+UI_DIR = Path(__file__).resolve().parent / "ui"
+MESI_SQLITE_PATH = os.getenv("MESI_SQLITE_PATH", str(REPO_ROOT / ".mesi_wal.db"))
+REDIS_URL = os.getenv("MESI_REDIS_URL", "redis://127.0.0.1:6379")
+
+
+# ---------------------------------------------------------------------------
+# Telemetry Store
+# ---------------------------------------------------------------------------
+
+
+class TelemetryStore:
+    """Read-safe Redis Hot Plane + SQLite Cold Plane inspector for Mission Control."""
+
+    def __init__(
+        self,
+        redis_url: str = REDIS_URL,
+        sqlite_path: str = MESI_SQLITE_PATH,
+    ) -> None:
+        self.redis_url = redis_url
+        self.sqlite_path = sqlite_path
+        self._redis: redis.Redis | None = None
+
+    async def connect(self) -> None:
+        self._redis = redis.from_url(
+            self.redis_url,
+            decode_responses=True,
+            protocol=2,
+        )
+        await self._redis.ping()
+
+    async def close(self) -> None:
+        if self._redis is not None:
+            await self._redis.close()
+
+    @property
+    def redis(self) -> redis.Redis:
+        if self._redis is None:
+            raise RuntimeError("TelemetryStore not connected")
+        return self._redis
+
+    def _read_sqlite(self) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        """Safely read wal_facts and tombstones from SQLite WAL without crashing if absent."""
+        db_path = Path(self.sqlite_path)
+        if not db_path.exists():
+            return [], []
+        conn: sqlite3.Connection | None = None
+        try:
+            conn = sqlite3.connect(str(db_path), timeout=2.0)
+            conn.execute("PRAGMA journal_mode=WAL")
+            facts_rows = []
+            tomb_rows = []
+            tables = {
+                row[0]
+                for row in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                ).fetchall()
+            }
+            if "wal_facts" in tables:
+                facts_rows = [
+                    {"k": r[0], "v": r[1], "author": r[2], "ts": r[3]}
+                    for r in conn.execute(
+                        "SELECT k, v, author, ts FROM wal_facts ORDER BY ts DESC LIMIT 30"
+                    ).fetchall()
+                ]
+            if "tombstones" in tables:
+                tomb_rows = [
+                    {"id": r[0], "summary": r[1], "error_sig": r[2], "ts": r[3]}
+                    for r in conn.execute(
+                        "SELECT id, summary, error_sig, ts FROM tombstones ORDER BY id DESC LIMIT 20"
+                    ).fetchall()
+                ]
+            return facts_rows, tomb_rows
+        except sqlite3.Error:
+            return [], []
+        finally:
+            if conn is not None:
+                conn.close()
+
+    def _write_sqlite_fact(self, key: str, value: str, author: str) -> None:
+        conn = sqlite3.connect(self.sqlite_path, timeout=2.0)
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS wal_facts (k TEXT PRIMARY KEY, v TEXT NOT NULL, author TEXT, ts REAL)"
+            )
+            conn.execute(
+                "INSERT OR REPLACE INTO wal_facts (k, v, author, ts) VALUES (?, ?, ?, ?)",
+                (key, value, author, time.time()),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    def _write_sqlite_tombstone(self, summary: str, error_sig: str) -> None:
+        conn = sqlite3.connect(self.sqlite_path, timeout=2.0)
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS tombstones (id INTEGER PRIMARY KEY AUTOINCREMENT, summary TEXT, error_sig TEXT, ts REAL)"
+            )
+            conn.execute(
+                "INSERT INTO tombstones (summary, error_sig, ts) VALUES (?, ?, ?)",
+                (summary, error_sig, time.time()),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    async def get_last_events(self, limit: int = 100) -> list[dict[str, Any]]:
+        rev = await self.redis.xrevrange("stream:bus:events", "+", "-", count=limit)
+        events: list[dict[str, Any]] = []
+        for entry_id, fields in rev:
+            payload_raw = fields.get("payload", "{}")
+            try:
+                payload = json.loads(payload_raw)
+            except json.JSONDecodeError:
+                payload = {}
+            events.append(
+                {
+                    "id": entry_id,
+                    "type": fields.get("type", payload.get("type", "EVENT")),
+                    "payload": payload,
+                }
+            )
+        events.reverse()
+        return events
+
+    async def build_snapshot(self) -> dict[str, Any]:
+        """Collect complete live Redis + SQLite telemetry snapshot."""
+        # 1. Leases (mesi:lease:{rel_path}:{symbol})
+        lease_keys = sorted(await self.redis.keys("mesi:lease:*"))
+        leases: list[dict[str, Any]] = []
+        for lkey in lease_keys:
+            rest = lkey[len("mesi:lease:") :]
+            if ":" in rest:
+                rel_path, symbol = rest.rsplit(":", 1)
+            else:
+                rel_path, symbol = rest, ""
+            holder = await self.redis.get(lkey)
+            pttl = await self.redis.pttl(lkey)
+            if holder:
+                leases.append(
+                    {
+                        "key": f"{rel_path}:{symbol}",
+                        "file": rel_path,
+                        "symbol": symbol,
+                        "holder": holder,
+                        "pttl_ms": max(0, int(pttl)),
+                    }
+                )
+
+        # 2. Readers (mesi:readers:{rel_path})
+        reader_keys = sorted(await self.redis.keys("mesi:readers:*"))
+        readers: dict[str, list[str]] = {}
+        for rkey in reader_keys:
+            rel_path = rkey[len("mesi:readers:") :]
+            members = sorted(await self.redis.smembers(rkey))
+            if members:
+                readers[rel_path] = members
+
+        # 3. Invalidations (mesi:invalid:{agent_id})
+        invalid_keys = sorted(await self.redis.keys("mesi:invalid:*"))
+        invalidations: dict[str, dict[str, str]] = {}
+        for ikey in invalid_keys:
+            agent_id = ikey[len("mesi:invalid:") :]
+            entries = await self.redis.hgetall(ikey)
+            if entries:
+                invalidations[agent_id] = entries
+
+        # 4. Symbols (mesi:sym:{rel_path}:{symbol})
+        sym_keys = sorted(await self.redis.keys("mesi:sym:*"))
+        symbol_count = len(sym_keys)
+        symbols: list[dict[str, Any]] = []
+        # Prioritize files with active readers, leases, or invalidations first, then recent updates
+        active_files = set(readers.keys()) | {l["file"] for l in leases}
+        for agent_invs in invalidations.values():
+            for field in agent_invs:
+                active_files.add(field.rsplit(":", 1)[0])
+
+        for skey in sym_keys:
+            rest = skey[len("mesi:sym:") :]
+            if ":" in rest:
+                rel_path, symbol = rest.rsplit(":", 1)
+            else:
+                rel_path, symbol = rest, ""
+            if len(symbols) < 100 or rel_path in active_files:
+                data = await self.redis.hgetall(skey)
+                try:
+                    updated_at = float(data.get("updated_at") or 0.0)
+                except ValueError:
+                    updated_at = 0.0
+                symbols.append(
+                    {
+                        "file": rel_path,
+                        "symbol": symbol,
+                        "sig_hash": data.get("sig_hash", ""),
+                        "signature": data.get("signature", ""),
+                        "updated_at": updated_at,
+                    }
+                )
+        symbols.sort(
+            key=lambda s: (s["file"] in active_files, s["updated_at"]),
+            reverse=True,
+        )
+        symbols = symbols[:100]
+
+        # 5. Events (last 100)
+        events = await self.get_last_events(limit=100)
+
+        # 6. Cursors & Agent Discovery
+        cursor_keys = sorted(await self.redis.keys("mesi:cursor:*"))
+        cursors: dict[str, str] = {}
+        for ckey in cursor_keys:
+            agent_id = ckey[len("mesi:cursor:") :]
+            cursors[agent_id] = (await self.redis.get(ckey)) or "0-0"
+
+        agent_ids: set[str] = set(cursors.keys()) | set(invalidations.keys())
+        for l in leases:
+            if l["holder"]:
+                agent_ids.add(l["holder"])
+        for members in readers.values():
+            agent_ids.update(members)
+        for ev in events:
+            aid = ev.get("payload", {}).get("agent_id")
+            if isinstance(aid, str) and aid and aid != "watcher":
+                agent_ids.add(aid)
+
+        agents: list[dict[str, Any]] = []
+        for aid in sorted(agent_ids):
+            held_leases = [l for l in leases if l["holder"] == aid]
+            read_files = [fp for fp, members in readers.items() if aid in members]
+            inv_fields = invalidations.get(aid, {})
+            if inv_fields:
+                state = "invalid"
+            elif held_leases:
+                state = "exclusive"
+            elif read_files:
+                state = "shared"
+            else:
+                state = "idle"
+            agents.append(
+                {
+                    "id": aid,
+                    "cursor": cursors.get(aid, "0-0"),
+                    "last_seen": time.time(),
+                    "state": state,
+                    "leases": len(held_leases),
+                    "readers": len(read_files),
+                    "invalidations": len(inv_fields),
+                }
+            )
+
+        # 7. SQLite Cold Plane
+        wal_facts, tombstones = self._read_sqlite()
+
+        return {
+            "ts": time.time(),
+            "agents": agents,
+            "leases": leases,
+            "readers": readers,
+            "invalidations": invalidations,
+            "symbol_count": symbol_count,
+            "symbols": symbols,
+            "events": events,
+            "wal_facts": wal_facts,
+            "tombstones": tombstones,
+        }
+
+
+def _state_signature(snapshot: dict[str, Any]) -> str:
+    """Compute canonical string of mutable state fields (excluding volatile ts)."""
+    stable = {
+        "agents": [
+            {k: v for k, v in a.items() if k != "last_seen"}
+            for a in snapshot.get("agents", [])
+        ],
+        "leases": [
+            {k: v for k, v in l.items() if k != "pttl_ms"}
+            for l in snapshot.get("leases", [])
+        ],
+        "readers": snapshot.get("readers", {}),
+        "invalidations": snapshot.get("invalidations", {}),
+        "symbol_count": snapshot.get("symbol_count", 0),
+        "wal_facts": snapshot.get("wal_facts", []),
+        "tombstones": snapshot.get("tombstones", []),
+    }
+    return json.dumps(stable, sort_keys=True, separators=(",", ":"))
+
+
+# ---------------------------------------------------------------------------
+# FastAPI App
+# ---------------------------------------------------------------------------
+
+
+def create_app() -> FastAPI:
+    app = FastAPI(title="MESI-Bus Mission Control")
+    store = TelemetryStore()
+
+    @app.on_event("startup")
+    async def _startup() -> None:
+        await store.connect()
+
+    @app.on_event("shutdown")
+    async def _shutdown() -> None:
+        await store.close()
+
+    @app.get("/")
+    async def index() -> FileResponse:
+        return FileResponse(UI_DIR / "index.html")
+
+    @app.get("/styles.css")
+    async def styles_css() -> FileResponse:
+        return FileResponse(UI_DIR / "styles.css")
+
+    @app.get("/bus_canvas.js")
+    async def bus_canvas_js() -> FileResponse:
+        return FileResponse(UI_DIR / "bus_canvas.js")
+
+    @app.get("/app.js")
+    async def app_js() -> FileResponse:
+        return FileResponse(UI_DIR / "app.js")
+
+    app.mount("/static", StaticFiles(directory=str(UI_DIR)), name="static")
+
+    @app.get("/api/snapshot")
+    async def api_snapshot() -> dict[str, Any]:
+        return await store.build_snapshot()
+
+    @app.websocket("/ws/live")
+    async def ws_live(websocket: WebSocket) -> None:
+        await websocket.accept()
+        send_lock = asyncio.Lock()
+
+        snapshot = await store.build_snapshot()
+        async with send_lock:
+            await websocket.send_json({"type": "SNAPSHOT", "data": snapshot})
+
+        events = snapshot.get("events", [])
+        last_id = events[-1]["id"] if events else "$"
+        last_sig = _state_signature(snapshot)
+
+        async def _send_json(payload: dict[str, Any]) -> None:
+            async with send_lock:
+                await websocket.send_json(payload)
+
+        async def stream_events() -> None:
+            nonlocal last_id
+            while True:
+                res = await store.redis.xread(
+                    {"stream:bus:events": last_id},
+                    count=50,
+                    block=250,
+                )
+                for _stream, entries in res:
+                    for entry_id, fields in entries:
+                        last_id = entry_id
+                        raw_payload = fields.get("payload", "{}")
+                        try:
+                            payload = json.loads(raw_payload)
+                        except json.JSONDecodeError:
+                            payload = {}
+                        await _send_json(
+                            {
+                                "type": "BUS_EVENT",
+                                "event": {
+                                    "id": entry_id,
+                                    "type": fields.get("type", "EVENT"),
+                                    "payload": payload,
+                                },
+                            }
+                        )
+
+        async def diff_state() -> None:
+            nonlocal last_sig
+            while True:
+                await asyncio.sleep(0.3)
+                current = await store.build_snapshot()
+                sig = _state_signature(current)
+                if sig != last_sig:
+                    last_sig = sig
+                    await _send_json({"type": "STATE_UPDATE", "data": current})
+
+        async def drain_rx() -> None:
+            while True:
+                await websocket.receive_text()
+
+        tasks = [
+            asyncio.create_task(stream_events()),
+            asyncio.create_task(diff_state()),
+            asyncio.create_task(drain_rx()),
+        ]
+        try:
+            _done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+        except WebSocketDisconnect:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    @app.post("/api/simulate")
+    async def api_simulate() -> dict[str, str]:
+        async def _demo_sequence() -> None:
+            rel_path = "src/demo_billing.py"
+            symbol = "compute_invoice"
+
+            # t=0.0s: Shared READ readers + cursor registration
+            await store.redis.sadd(f"mesi:readers:{rel_path}", "sim-agent-a", "sim-worker-b")
+            await store.redis.set("mesi:cursor:sim-agent-a", "0-0")
+            await store.redis.set("mesi:cursor:sim-worker-b", "0-0")
+            await store.redis.xadd(
+                "stream:bus:events",
+                {
+                    "type": "READ",
+                    "payload": json.dumps(
+                        {"file": rel_path, "symbol": symbol, "agent_id": "sim-worker-b"},
+                        separators=(",", ":"),
+                    ),
+                },
+                maxlen=1000,
+                approximate=True,
+            )
+
+            # t=0.8s: Exclusive INTENT lease
+            await asyncio.sleep(0.8)
+            await store.redis.set(
+                f"mesi:lease:{rel_path}:{symbol}",
+                "sim-agent-a",
+                px=30000,
+            )
+            await store.redis.xadd(
+                "stream:bus:events",
+                {
+                    "type": "INTENT",
+                    "payload": json.dumps(
+                        {
+                            "file": rel_path,
+                            "symbol": symbol,
+                            "plan": "Add currency parameter to compute_invoice",
+                            "agent_id": "sim-agent-a",
+                        },
+                        separators=(",", ":"),
+                    ),
+                },
+                maxlen=1000,
+                approximate=True,
+            )
+
+            # t=1.8s: AST_SIG_CHANGED + peer invalidation
+            await asyncio.sleep(1.0)
+            old_sig = "def compute_invoice(amount: float) -> float:"
+            new_sig = "def compute_invoice(amount: float, currency: str = 'USD') -> float:"
+            await store.redis.hset(
+                f"mesi:sym:{rel_path}:{symbol}",
+                mapping={
+                    "sig_hash": "demo7f8e9a1b2c3d",
+                    "signature": new_sig,
+                    "updated_at": str(time.time()),
+                },
+            )
+            await store.redis.hset(
+                "mesi:invalid:sim-worker-b",
+                f"{rel_path}:{symbol}",
+                f"{old_sig} -> {new_sig}",
+            )
+            await store.redis.xadd(
+                "stream:bus:events",
+                {
+                    "type": "AST_SIG_CHANGED",
+                    "payload": json.dumps(
+                        {
+                            "rel_path": rel_path,
+                            "symbol": symbol,
+                            "old_sig": old_sig,
+                            "new_sig": new_sig,
+                            "agent_id": "sim-agent-a",
+                        },
+                        separators=(",", ":"),
+                    ),
+                },
+                maxlen=1000,
+                approximate=True,
+            )
+
+            # t=2.8s: GUIDANCE + WAL invariant
+            await asyncio.sleep(1.0)
+            store._write_sqlite_fact(
+                "billing/currency_contract",
+                "compute_invoice accepts optional currency='USD'",
+                "sim-agent-a",
+            )
+            await store.redis.xadd(
+                "stream:bus:events",
+                {
+                    "type": "GUIDANCE",
+                    "payload": json.dumps(
+                        {
+                            "msg": "Updated compute_invoice signature with optional currency='USD'; sim-worker-b please rebase.",
+                            "target": "sim-worker-b",
+                            "agent_id": "sim-agent-a",
+                        },
+                        separators=(",", ":"),
+                    ),
+                },
+                maxlen=1000,
+                approximate=True,
+            )
+
+            # t=3.8s: TOMBSTONE
+            await asyncio.sleep(1.0)
+            store._write_sqlite_tombstone(
+                "sim-worker-b attempted stale write before rebasing currency param",
+                "SEMANTIC_CONFLICT: src/demo_billing.py:compute_invoice",
+            )
+            await store.redis.xadd(
+                "stream:bus:events",
+                {
+                    "type": "TOMBSTONE",
+                    "payload": json.dumps(
+                        {
+                            "summary": "sim-worker-b rebased after SEMANTIC_CONFLICT",
+                            "error_sig": "SEMANTIC_CONFLICT: src/demo_billing.py:compute_invoice",
+                            "agent_id": "sim-worker-b",
+                        },
+                        separators=(",", ":"),
+                    ),
+                },
+                maxlen=1000,
+                approximate=True,
+            )
+
+        asyncio.create_task(_demo_sequence())
+        return {"status": "started"}
+
+    return app
+
+
+app = create_app()
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="MESI-Bus Mission Control Dashboard Server")
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=8765)
+    args = parser.parse_args()
+    uvicorn.run(app, host=args.host, port=args.port)
+
+
+if __name__ == "__main__":
+    main()
