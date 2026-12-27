@@ -59,7 +59,21 @@ class TelemetryStore:
     ) -> None:
         self.redis_url = redis_url
         self.sqlite_path = sqlite_path
+        self._sqlite_overridden = bool(os.getenv("MESI_SQLITE_PATH"))
         self._redis: redis.Redis | None = None
+
+    def active_sqlite_path(self, orchestrator: Any | None = None) -> str:
+        """Follow user-selected workspace WAL when MESI_SQLITE_PATH env is not pinned."""
+        if not self._sqlite_overridden and orchestrator is not None:
+            active_repo = (
+                getattr(orchestrator, "active_repo_dir", "")
+                or (orchestrator.get_watcher_info().get("repo_dir") or "")
+            )
+            if active_repo:
+                repo_db = Path(active_repo) / ".mesi_wal.db"
+                if repo_db.exists():
+                    return str(repo_db)
+        return self.sqlite_path
 
     async def connect(self) -> None:
         self._redis = redis.from_url(
@@ -79,9 +93,11 @@ class TelemetryStore:
             raise RuntimeError("TelemetryStore not connected")
         return self._redis
 
-    def _read_sqlite(self) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    def _read_sqlite(
+        self, sqlite_path_override: str | None = None
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         """Safely read wal_facts and tombstones from SQLite WAL without crashing if absent."""
-        db_path = Path(self.sqlite_path)
+        db_path = Path(sqlite_path_override or self.sqlite_path)
         if not db_path.exists():
             return [], []
         conn: sqlite3.Connection | None = None
@@ -308,7 +324,9 @@ class TelemetryStore:
                 }
             )
 
-        wal_facts, tombstones = self._read_sqlite()
+        wal_facts, tombstones = self._read_sqlite(
+            self.active_sqlite_path(orchestrator=orchestrator)
+        )
         watcher_info = (
             orchestrator.get_watcher_info()
             if orchestrator
@@ -433,6 +451,10 @@ def create_app() -> FastAPI:
     async def api_repo_check(path: str = "") -> dict[str, Any]:
         return orchestrator.check_repo(path)
 
+    @app.get("/api/fs/browse")
+    async def api_fs_browse(path: str = "") -> dict[str, Any]:
+        return orchestrator.browse_directories(path)
+
     # -- Fleet Control --
     @app.get("/api/agents")
     async def api_agents() -> dict[str, Any]:
@@ -515,7 +537,19 @@ def create_app() -> FastAPI:
     @app.post("/api/watcher/restart")
     async def api_watcher_restart(request: Request) -> dict[str, Any]:
         body = await _parse_json_body(request)
-        repo_dir = str(body.get("repo_dir") or orchestrator.get_config()["default_repo"])
+        watcher_repo = orchestrator.get_watcher_info().get("repo_dir", "")
+        cfg = orchestrator.get_config()
+        repo_dir = str(
+            body.get("repo_dir")
+            or watcher_repo
+            or orchestrator.active_repo_dir
+            or cfg.get("default_repo", "")
+        ).strip()
+        if not repo_dir:
+            raise HTTPException(
+                status_code=400,
+                detail="Select a target workspace directory first before syncing watcher",
+            )
         return await orchestrator.restart_watcher(repo_dir)
 
     @app.post("/api/bus/reset")
@@ -744,7 +778,10 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="MESI-Bus Swarm Command Center")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument("--repo", default="", help="Optional initial target workspace directory")
     args = parser.parse_args()
+    if args.repo:
+        os.environ["MESI_DEFAULT_REPO"] = str(Path(args.repo).resolve())
     uvicorn.run(app, host=args.host, port=args.port)
 
 

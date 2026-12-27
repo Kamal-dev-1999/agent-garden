@@ -35,9 +35,23 @@ const dom = {
   btnClear: document.getElementById("btn-clear"),
 
   repoDirInput: document.getElementById("repo-dir-input"),
+  btnBrowseRepo: document.getElementById("btn-browse-repo"),
   btnCheckRepo: document.getElementById("btn-check-repo"),
+  btnClearRecent: document.getElementById("btn-clear-recent"),
   repoPresets: document.getElementById("repo-presets"),
   repoStatusBadge: document.getElementById("repo-status-badge"),
+
+  workspaceModal: document.getElementById("workspace-modal"),
+  btnCloseWorkspaceModal: document.getElementById("btn-close-workspace-modal"),
+  workspaceQuickPlaces: document.getElementById("workspace-quick-places"),
+  workspaceRoots: document.getElementById("workspace-roots"),
+  btnDirUp: document.getElementById("btn-dir-up"),
+  workspacePathInput: document.getElementById("workspace-path-input"),
+  btnDirGo: document.getElementById("btn-dir-go"),
+  workspaceDirList: document.getElementById("workspace-dir-list"),
+  workspaceSelectedPreview: document.getElementById("workspace-selected-preview"),
+  btnCancelWorkspace: document.getElementById("btn-cancel-workspace"),
+  btnConfirmWorkspace: document.getElementById("btn-confirm-workspace"),
 
   countDec: document.getElementById("count-dec"),
   countInc: document.getElementById("count-inc"),
@@ -220,9 +234,157 @@ function rebuildAgentSlots(count) {
   }
 }
 
+const RECENT_WORKSPACES_KEY = "mesi_recent_workspaces_v1";
+const LAST_WORKSPACE_KEY = "mesi_last_workspace_v1";
+let modalCurrentPath = "";
+let modalParentPath = null;
+let modalSelectedPath = "";
+
+function getRecentWorkspaces() {
+  try {
+    const raw = localStorage.getItem(RECENT_WORKSPACES_KEY);
+    const parsed = JSON.parse(raw || "[]");
+    return Array.isArray(parsed) ? parsed.filter((x) => typeof x === "string" && x.trim()) : [];
+  } catch {
+    return [];
+  }
+}
+
+function renderRecentWorkspaces() {
+  if (!dom.repoPresets) return;
+  const list = getRecentWorkspaces();
+  if (list.length === 0) {
+    dom.repoPresets.innerHTML = "";
+    dom.repoPresets.hidden = true;
+    if (dom.btnClearRecent) dom.btnClearRecent.hidden = true;
+    return;
+  }
+  dom.repoPresets.hidden = false;
+  if (dom.btnClearRecent) dom.btnClearRecent.hidden = false;
+  dom.repoPresets.innerHTML = list
+    .map((p) => {
+      const label = p.split(/[\\/]/).filter(Boolean).pop() || p;
+      return `<button class="repo-preset chip-btn" data-repo="${escapeHtml(p)}" title="${escapeHtml(p)}" type="button">${escapeHtml(label)}</button>`;
+    })
+    .join("");
+}
+
+function recordUserWorkspace(path) {
+  const clean = (path || "").trim();
+  if (!clean) return;
+  try {
+    localStorage.setItem(LAST_WORKSPACE_KEY, clean);
+    const next = [clean, ...getRecentWorkspaces().filter((x) => x !== clean)].slice(0, 4);
+    localStorage.setItem(RECENT_WORKSPACES_KEY, JSON.stringify(next));
+  } catch {
+    // Ignore storage quota errors
+  }
+  renderRecentWorkspaces();
+}
+
+function clearRecentWorkspaces() {
+  try {
+    localStorage.removeItem(RECENT_WORKSPACES_KEY);
+    localStorage.removeItem(LAST_WORKSPACE_KEY);
+  } catch {
+    // Ignore storage errors
+  }
+  renderRecentWorkspaces();
+}
+
+function updateModalSelection(path) {
+  modalSelectedPath = path || modalCurrentPath || "";
+  if (dom.workspaceSelectedPreview) {
+    dom.workspaceSelectedPreview.textContent = modalSelectedPath || "—";
+    dom.workspaceSelectedPreview.title = modalSelectedPath;
+  }
+  dom.workspaceDirList?.querySelectorAll(".dir-row").forEach((row) => {
+    row.classList.toggle("selected", row.dataset.path === modalSelectedPath);
+  });
+}
+
+async function browseWorkspaceDir(targetPath = "") {
+  if (!dom.workspaceDirList) return;
+  dom.workspaceDirList.innerHTML = '<div class="empty-note">Loading folders...</div>';
+  try {
+    const res = await apiGet("/api/fs/browse", targetPath ? { path: targetPath } : null);
+    modalCurrentPath = res.current_path || "";
+    modalParentPath = res.parent_path ?? null;
+    if (dom.workspacePathInput) dom.workspacePathInput.value = modalCurrentPath;
+    if (dom.btnDirUp) dom.btnDirUp.disabled = modalParentPath === null;
+
+    if (dom.workspaceQuickPlaces) {
+      dom.workspaceQuickPlaces.innerHTML = (res.quick_places || [])
+        .map(
+          (q) =>
+            `<button class="chip-btn dir-jump" data-path="${escapeHtml(q.path)}" type="button">${escapeHtml(q.label)}</button>`,
+        )
+        .join("");
+    }
+    if (dom.workspaceRoots) {
+      dom.workspaceRoots.innerHTML = (res.roots || [])
+        .map(
+          (r) =>
+            `<button class="chip-btn dir-jump" data-path="${escapeHtml(r.path)}" type="button">${escapeHtml(r.label)}</button>`,
+        )
+        .join("");
+    }
+
+    const entries = res.entries || [];
+    if (entries.length === 0) {
+      dom.workspaceDirList.innerHTML =
+        '<div class="empty-note">No visible subfolders here — click "Use This Workspace" to select this folder.</div>';
+    } else {
+      dom.workspaceDirList.innerHTML = entries
+        .map((e) => {
+          const badges = [
+            e.is_git ? '<span class="dir-badge git">git</span>' : "",
+            e.has_package_json ? '<span class="dir-badge">node</span>' : "",
+            e.has_pyproject ? '<span class="dir-badge">python</span>' : "",
+            e.has_opencode_json ? '<span class="dir-badge mcp">mcp</span>' : "",
+          ].join("");
+          return `
+            <button class="dir-row" data-path="${escapeHtml(e.path)}" type="button">
+              <span class="dir-name">&#128193; ${escapeHtml(e.name)}</span>
+              <span class="dir-badges">${badges}</span>
+            </button>
+          `;
+        })
+        .join("");
+    }
+    updateModalSelection(modalCurrentPath);
+  } catch (err) {
+    dom.workspaceDirList.innerHTML = `<div class="empty-note">Cannot open folder: ${escapeHtml(err.message)}</div>`;
+  }
+}
+
+async function openWorkspaceModal() {
+  if (!dom.workspaceModal) return;
+  dom.workspaceModal.hidden = false;
+  const current = dom.repoDirInput?.value.trim() || "";
+  try {
+    await browseWorkspaceDir(current);
+  } catch {
+    await browseWorkspaceDir("");
+  }
+  // If typed path didn't exist, fall back cleanly to home directory
+  if (!modalCurrentPath && current) {
+    await browseWorkspaceDir("");
+  }
+}
+
+function closeWorkspaceModal() {
+  if (dom.workspaceModal) dom.workspaceModal.hidden = true;
+}
+
 async function checkRepo() {
-  const path = dom.repoDirInput?.value.trim();
-  if (!path || !dom.repoStatusBadge) return;
+  const path = dom.repoDirInput?.value.trim() || "";
+  if (!dom.repoStatusBadge) return;
+  if (!path) {
+    dom.repoStatusBadge.textContent = "No workspace selected — click Browse or enter a folder path";
+    dom.repoStatusBadge.className = "repo-badge neutral";
+    return;
+  }
   try {
     const res = await apiGet("/api/repo/check", { path });
     if (!res.exists) {
@@ -230,6 +392,8 @@ async function checkRepo() {
       dom.repoStatusBadge.className = "repo-badge invalid";
       return;
     }
+    if (dom.repoDirInput) dom.repoDirInput.value = res.path;
+    recordUserWorkspace(res.path);
     const flags = [
       res.is_git ? "git ok" : "no .git",
       res.has_opencode_json ? "opencode.json ok" : "needs opencode.json (auto-init ready)",
@@ -246,10 +410,17 @@ async function checkRepo() {
 
 function renderWatcherAndRepo(snapshot) {
   const w = snapshot.watcher || {};
-  const repoLabel = w.repo_dir || dom.repoDirInput?.value.trim() || "unconfigured";
+  const repoLabel = w.repo_dir || dom.repoDirInput?.value.trim() || "";
   if (dom.repoPill) {
-    dom.repoPill.textContent = repoLabel.split(/[\\/]/).filter(Boolean).pop() || repoLabel;
-    dom.repoPill.title = repoLabel;
+    if (repoLabel) {
+      dom.repoPill.textContent = repoLabel.split(/[\\/]/).filter(Boolean).pop() || repoLabel;
+      dom.repoPill.title = repoLabel;
+      dom.repoPill.className = "pill pill-info";
+    } else {
+      dom.repoPill.textContent = "no workspace";
+      dom.repoPill.title = "Select a target workspace";
+      dom.repoPill.className = "pill pill-muted";
+    }
   }
 
   const externalActive = w.status !== "running" && (snapshot.symbol_count || 0) > 0;
@@ -917,12 +1088,70 @@ function bindEvents() {
   dom.agentCountInput?.addEventListener("change", () => setAgentCount(dom.agentCountInput.value));
   dom.countChips.forEach((c) => c.addEventListener("click", () => setAgentCount(c.dataset.count)));
 
+  dom.btnBrowseRepo?.addEventListener("click", openWorkspaceModal);
   dom.btnCheckRepo?.addEventListener("click", checkRepo);
+  dom.repoDirInput?.addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter") {
+      ev.preventDefault();
+      checkRepo();
+    }
+  });
+  dom.btnClearRecent?.addEventListener("click", clearRecentWorkspaces);
   dom.repoPresets?.addEventListener("click", (ev) => {
     const btn = ev.target.closest(".repo-preset");
     if (!btn || !dom.repoDirInput) return;
     dom.repoDirInput.value = btn.dataset.repo || "";
     checkRepo();
+  });
+
+  // Workspace Folder Picker Modal events
+  dom.btnCloseWorkspaceModal?.addEventListener("click", closeWorkspaceModal);
+  dom.btnCancelWorkspace?.addEventListener("click", closeWorkspaceModal);
+  dom.workspaceModal?.addEventListener("click", (ev) => {
+    if (ev.target === dom.workspaceModal) closeWorkspaceModal();
+  });
+  dom.btnDirUp?.addEventListener("click", () => {
+    if (modalParentPath !== null) browseWorkspaceDir(modalParentPath);
+  });
+  dom.btnDirGo?.addEventListener("click", () => {
+    browseWorkspaceDir(dom.workspacePathInput?.value.trim() || "");
+  });
+  dom.workspacePathInput?.addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter") {
+      ev.preventDefault();
+      browseWorkspaceDir(dom.workspacePathInput.value.trim());
+    }
+  });
+  dom.workspaceQuickPlaces?.addEventListener("click", (ev) => {
+    const btn = ev.target.closest(".dir-jump");
+    if (btn) browseWorkspaceDir(btn.dataset.path || "");
+  });
+  dom.workspaceRoots?.addEventListener("click", (ev) => {
+    const btn = ev.target.closest(".dir-jump");
+    if (btn) browseWorkspaceDir(btn.dataset.path || "");
+  });
+  dom.workspaceDirList?.addEventListener("click", (ev) => {
+    const row = ev.target.closest(".dir-row");
+    if (row) updateModalSelection(row.dataset.path || "");
+  });
+  dom.workspaceDirList?.addEventListener("dblclick", (ev) => {
+    const row = ev.target.closest(".dir-row");
+    if (row && row.dataset.path) browseWorkspaceDir(row.dataset.path);
+  });
+  dom.btnConfirmWorkspace?.addEventListener("click", async () => {
+    const chosen = (modalSelectedPath || modalCurrentPath || "").trim();
+    if (chosen && dom.repoDirInput) {
+      dom.repoDirInput.value = chosen;
+      closeWorkspaceModal();
+      await checkRepo();
+    } else {
+      closeWorkspaceModal();
+    }
+  });
+  document.addEventListener("keydown", (ev) => {
+    if (ev.key === "Escape" && dom.workspaceModal && !dom.workspaceModal.hidden) {
+      closeWorkspaceModal();
+    }
   });
 
   dom.modelSelect?.addEventListener("change", () => {
@@ -934,6 +1163,11 @@ function bindEvents() {
 
   dom.btnLaunchFleet?.addEventListener("click", async () => {
     const repo_dir = dom.repoDirInput?.value.trim() || "";
+    if (!repo_dir) {
+      setFeedback("Select a Target Workspace first (click Browse or paste a folder path).", "err");
+      dom.repoDirInput?.focus();
+      return;
+    }
     const count = Math.max(1, Math.min(8, parseInt(dom.agentCountInput?.value || "3", 10) || 3));
     const model = dom.modelSelect?.value || configModels[0];
     const timeout_secs = parseInt(dom.timeoutInput?.value || "300", 10) || 300;
@@ -1069,9 +1303,14 @@ function bindEvents() {
   });
 
   dom.btnRestartWatcher?.addEventListener("click", async () => {
+    const chosen = dom.repoDirInput?.value.trim() || currentSnapshot?.watcher?.repo_dir || "";
+    if (!chosen) {
+      setFeedback("Select a Target Workspace first (click Browse) before syncing watcher.", "err");
+      return;
+    }
     try {
       const res = await apiPost("/api/watcher/restart", {
-        repo_dir: dom.repoDirInput?.value.trim() || "",
+        repo_dir: chosen,
       });
       setFeedback(`AST Watcher synced on ${res.repo_dir} (pid ${res.pid})`, "ok");
       const snap = await apiGet("/api/snapshot");
@@ -1188,8 +1427,14 @@ async function initMissionControl() {
         .map((m) => `<option value="${escapeHtml(m)}">${escapeHtml(m)}</option>`)
         .join("");
     }
-    if (dom.repoDirInput && cfg.default_repo) {
-      dom.repoDirInput.value = cfg.default_repo;
+    let savedWorkspace = "";
+    try {
+      savedWorkspace = localStorage.getItem(LAST_WORKSPACE_KEY) || "";
+    } catch {
+      savedWorkspace = "";
+    }
+    if (dom.repoDirInput) {
+      dom.repoDirInput.value = cfg.default_repo || savedWorkspace || "";
     }
     const rlDef = cfg.rate_limit_defaults || {};
     if (dom.maxConcurrentInput && rlDef.max_concurrent_per_provider != null) {
@@ -1207,14 +1452,7 @@ async function initMissionControl() {
     if (dom.autoFallbackCheck && typeof rlDef.auto_fallback === "boolean") {
       dom.autoFallbackCheck.checked = rlDef.auto_fallback;
     }
-    if (dom.repoPresets && Array.isArray(cfg.presets) && cfg.presets.length > 0) {
-      dom.repoPresets.innerHTML = cfg.presets
-        .map(
-          (p) =>
-            `<button class="repo-preset chip-btn" data-repo="${escapeHtml(p.path)}" type="button">${escapeHtml(p.label)}</button>`,
-        )
-        .join("");
-    }
+    renderRecentWorkspaces();
     await checkRepo();
   } catch (err) {
     setFeedback(`Config init error: ${err.message}`, "err");

@@ -15,6 +15,8 @@ from typing import Any
 import pytest
 import pytest_asyncio
 
+from fastapi import HTTPException
+
 from mesi_mcp.dashboard_server import _state_signature, create_app
 from mesi_mcp.orchestrator import (
     AgentOrchestrator,
@@ -454,6 +456,7 @@ def test_dashboard_routes_and_state_signature_stability() -> None:
     app = create_app()
     paths = {getattr(r, "path", "") for r in app.routes}
     assert "/api/ratelimits" in paths
+    assert "/api/fs/browse" in paths
     assert "/api/agents/launch" in paths
 
     base_snap: dict[str, Any] = {
@@ -501,3 +504,53 @@ def test_dashboard_routes_and_state_signature_stability() -> None:
     changed_snap = json.loads(json.dumps(tick_snap))
     changed_snap["managed_agents"][0]["status"] = "running"
     assert _state_signature(base_snap) != _state_signature(changed_snap)
+
+
+def test_workspace_selection_no_recommendations_and_directory_browsing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("MESI_DEFAULT_REPO", raising=False)
+    monkeypatch.delenv("MESI_REPO_ROOT", raising=False)
+    orch = AgentOrchestrator(repo_root=tmp_path)
+
+    cfg = orch.get_config()
+    assert cfg["default_repo"] == ""
+    assert cfg["presets"] == []
+    assert cfg["home_dir"]
+
+    # Build a synthetic directory tree to browse
+    proj_git = tmp_path / "alpha-project"
+    proj_git.mkdir()
+    (proj_git / ".git").mkdir()
+    (proj_git / "package.json").write_text("{}", encoding="utf-8")
+    proj_py = tmp_path / "beta-py"
+    proj_py.mkdir()
+    (proj_py / "pyproject.toml").write_text("[project]\nname='x'\n", encoding="utf-8")
+    (tmp_path / ".hidden").mkdir()
+    some_file = tmp_path / "notes.txt"
+    some_file.write_text("hi", encoding="utf-8")
+
+    listing = orch.browse_directories(str(tmp_path))
+    assert listing["current_path"] == str(tmp_path.resolve()).replace("\\", "/")
+    assert listing["roots"]
+    names = [e["name"] for e in listing["entries"]]
+    assert names == ["alpha-project", "beta-py"]
+    assert listing["entries"][0]["is_git"] is True
+    assert listing["entries"][0]["has_package_json"] is True
+    assert listing["entries"][1]["has_pyproject"] is True
+
+    with pytest.raises(HTTPException) as exc_missing:
+        orch.browse_directories(str(tmp_path / "does-not-exist"))
+    assert exc_missing.value.status_code == 400
+
+    with pytest.raises(HTTPException) as exc_file:
+        orch.browse_directories(str(some_file))
+    assert exc_file.value.status_code == 400
+
+    # Scaffolding isolates MESI_SQLITE_PATH to the selected workspace
+    orch._scaffold_config(proj_git)
+    oc_cfg = json.loads((proj_git / "opencode.json").read_text(encoding="utf-8"))
+    srv_env = oc_cfg["mcp"]["servers"]["mesi-bus"]["environment"]
+    expected_posix = str(proj_git.resolve()).replace("\\", "/")
+    assert srv_env["MESI_REPO_ROOT"] == expected_posix
+    assert srv_env["MESI_SQLITE_PATH"] == f"{expected_posix}/.mesi_wal.db"

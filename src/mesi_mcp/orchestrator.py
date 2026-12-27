@@ -11,6 +11,7 @@ import random
 import re
 import shutil
 import sqlite3
+import string
 import subprocess
 import sys
 import tempfile
@@ -330,6 +331,10 @@ class AgentOrchestrator:
         self.monitor_tasks: dict[str, asyncio.Task] = {}
         self._cancel_events: dict[str, asyncio.Event] = {}
         self.governor = ProviderRateGovernor()
+        self.active_repo_dir: str = (
+            os.getenv("MESI_DEFAULT_REPO", "").strip()
+            or os.getenv("MESI_REPO_ROOT", "").strip()
+        )
         self._watcher_proc: subprocess.Popen | None = None
         self.watcher_info: dict[str, Any] = {
             "status": "stopped",
@@ -375,7 +380,9 @@ class AgentOrchestrator:
     def _discover_uv_exe() -> str:
         candidates = [
             Path.home() / ".local" / "bin" / "uv.exe",
-            Path(r"C:\Users\Kamal\.local\bin\uv.exe"),
+            Path.home() / ".local" / "bin" / "uv",
+            Path.home() / ".cargo" / "bin" / "uv.exe",
+            Path.home() / ".cargo" / "bin" / "uv",
         ]
         for c in candidates:
             if c.is_file():
@@ -474,25 +481,19 @@ class AgentOrchestrator:
     # ------------------------------------------------------------------
     def get_config(self) -> dict[str, Any]:
         opencode_exe = self._discover_opencode_exe()
-        presets = []
-        shareit = Path("D:/Downloads/ShareIt")
-        if shareit.is_dir():
-            presets.append({"label": "ShareIt", "path": "D:/Downloads/ShareIt"})
-        presets.append(
-            {"label": "mesi-mcp", "path": str(self.repo_root).replace("\\", "/")}
-        )
-        default_repo = (
-            "D:/Downloads/ShareIt"
-            if shareit.is_dir()
-            else str(self.repo_root).replace("\\", "/")
-        )
+        default_repo = ""
+        if self.active_repo_dir:
+            cand = Path(self.active_repo_dir)
+            if cand.is_dir():
+                default_repo = str(cand.resolve()).replace("\\", "/")
         defaults = self._default_policy_dict()
         return {
             "default_repo": default_repo,
+            "home_dir": str(Path.home().resolve()).replace("\\", "/"),
             "opencode_available": opencode_exe is not None,
             "opencode_exe": opencode_exe or "",
             "models": self._get_models_fast(),
-            "presets": presets,
+            "presets": [],
             "watcher": self.get_watcher_info(),
             "rate_limit_defaults": defaults,
             "rate_limits": self.governor.snapshot(),
@@ -524,18 +525,115 @@ class AgentOrchestrator:
             raise HTTPException(status_code=400, detail="Repository path is required")
         resolved = Path(raw).resolve()
         exists = resolved.is_dir()
+        posix_path = str(resolved).replace("\\", "/")
+        if exists:
+            self.active_repo_dir = posix_path
         return {
             "exists": exists,
-            "path": str(resolved).replace("\\", "/"),
+            "path": posix_path,
             "has_opencode_json": exists and (resolved / "opencode.json").is_file(),
             "has_agents_md": exists and (resolved / "AGENTS.md").is_file(),
             "is_git": exists and (resolved / ".git").exists(),
+        }
+
+    def browse_directories(self, path: str = "") -> dict[str, Any]:
+        """Browse local directories safely for interactive user workspace selection."""
+        quick_places: list[dict[str, str]] = []
+        home = Path.home().resolve()
+        if home.is_dir():
+            quick_places.append({"label": "Home", "path": str(home).replace("\\", "/")})
+            for sub_name in ("Desktop", "Documents", "Downloads"):
+                sub = home / sub_name
+                if sub.is_dir():
+                    quick_places.append(
+                        {"label": sub_name, "path": str(sub).replace("\\", "/")}
+                    )
+
+        drives: list[dict[str, str]] = []
+        if sys.platform.startswith("win"):
+            for letter in string.ascii_uppercase:
+                drv = f"{letter}:/"
+                try:
+                    if os.path.isdir(drv):
+                        drives.append({"label": f"{letter}:", "path": drv})
+                except OSError:
+                    continue
+        else:
+            drives.append({"label": "/", "path": "/"})
+
+        raw = (path or "").strip()
+        if not raw:
+            target = home if home.is_dir() else Path(".").resolve()
+        else:
+            target = Path(raw).resolve()
+            if not target.is_dir():
+                raise HTTPException(
+                    status_code=400, detail=f"Directory does not exist: {raw}"
+                )
+
+        parent = target.parent
+        parent_str = str(parent).replace("\\", "/") if parent != target else None
+
+        entries: list[dict[str, Any]] = []
+        try:
+            children = sorted(
+                (p for p in target.iterdir() if not p.name.startswith(".")),
+                key=lambda p: p.name.lower(),
+            )
+            for child in children:
+                try:
+                    if not child.is_dir():
+                        continue
+                    entries.append(
+                        {
+                            "name": child.name,
+                            "path": str(child.resolve()).replace("\\", "/"),
+                            "is_git": (child / ".git").exists(),
+                            "has_package_json": (child / "package.json").is_file(),
+                            "has_pyproject": (child / "pyproject.toml").is_file(),
+                            "has_opencode_json": (child / "opencode.json").is_file(),
+                        }
+                    )
+                except OSError:
+                    continue
+                if len(entries) >= 300:
+                    break
+        except PermissionError as exc:
+            raise HTTPException(
+                status_code=403, detail=f"Permission denied: {target}"
+            ) from exc
+
+        return {
+            "current_path": str(target).replace("\\", "/"),
+            "parent_path": parent_str,
+            "is_git": (target / ".git").exists(),
+            "has_opencode_json": (target / "opencode.json").is_file(),
+            "quick_places": quick_places,
+            "roots": drives,
+            "entries": entries,
         }
 
     def _scaffold_config(self, repo_path: Path) -> None:
         repo_posix = str(repo_path.resolve()).replace("\\", "/")
         mesi_posix = str(self.repo_root).replace("\\", "/")
         uv_exe = self._discover_uv_exe()
+        if sys.platform.startswith("win"):
+            fs_cmd = [
+                r"C:\Windows\System32\cmd.exe",
+                "/c",
+                "npx",
+                "-y",
+                "@modelcontextprotocol/server-filesystem",
+                repo_posix,
+            ]
+        else:
+            npx_exe = shutil.which("npx") or "npx"
+            fs_cmd = [
+                npx_exe,
+                "-y",
+                "@modelcontextprotocol/server-filesystem",
+                repo_posix,
+            ]
 
         opencode_json = repo_path / "opencode.json"
         if not opencode_json.exists():
@@ -555,14 +653,12 @@ class AgentOrchestrator:
                                 "-m",
                                 "mesi_mcp.proxy",
                                 "auto",
-                                r"C:\Windows\System32\cmd.exe",
-                                "/c",
-                                "npx",
-                                "-y",
-                                "@modelcontextprotocol/server-filesystem",
-                                repo_posix,
+                                *fs_cmd,
                             ],
-                            "environment": {"MESI_REPO_ROOT": repo_posix},
+                            "environment": {
+                                "MESI_REPO_ROOT": repo_posix,
+                                "MESI_SQLITE_PATH": f"{repo_posix}/.mesi_wal.db",
+                            },
                         }
                     }
                 },
@@ -771,6 +867,7 @@ class AgentOrchestrator:
             raise HTTPException(
                 status_code=400, detail=f"Repository directory does not exist: {repo_dir}"
             )
+        self.active_repo_dir = str(resolved).replace("\\", "/")
 
         if not (1 <= count <= 8):
             raise HTTPException(
@@ -1692,6 +1789,7 @@ class AgentOrchestrator:
         resolved = Path(raw).resolve()
         if not resolved.is_dir():
             raise HTTPException(status_code=400, detail=f"Invalid repo_dir: {repo_dir}")
+        self.active_repo_dir = str(resolved).replace("\\", "/")
 
         if self._watcher_proc is not None and self._watcher_proc.poll() is None:
             self._kill_process_tree(self._watcher_proc)

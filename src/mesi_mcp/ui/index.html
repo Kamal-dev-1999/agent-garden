@@ -62,16 +62,17 @@
         </div>
 
         <div class="field-group">
-          <label class="field-label" for="repo-dir-input">Target Workspace</label>
+          <div class="field-label-row">
+            <label class="field-label" for="repo-dir-input">Target Workspace</label>
+            <button id="btn-clear-recent" class="chip-btn" type="button" hidden title="Clear your recent workspaces list">Clear recent</button>
+          </div>
           <div class="input-row">
-            <input id="repo-dir-input" class="input" type="text" placeholder="D:/Downloads/ShareIt" />
+            <input id="repo-dir-input" class="input" type="text" placeholder="Select or paste local project folder..." />
+            <button id="btn-browse-repo" class="btn btn-sm btn-accent-outline" type="button">Browse</button>
             <button id="btn-check-repo" class="btn btn-sm btn-ghost" type="button">Check</button>
           </div>
-          <div id="repo-presets" class="preset-row">
-            <button class="repo-preset chip-btn" data-repo="D:/Downloads/ShareIt" type="button">ShareIt</button>
-            <button class="repo-preset chip-btn" data-repo="D:/Downloads/Agent-Connect/mesi-mcp" type="button">mesi-mcp</button>
-          </div>
-          <div id="repo-status-badge" class="repo-badge neutral">Not checked yet</div>
+          <div id="repo-presets" class="preset-row" hidden></div>
+          <div id="repo-status-badge" class="repo-badge neutral">No workspace selected — click Browse or enter a folder path</div>
         </div>
 
         <div class="field-group">
@@ -310,6 +311,40 @@
         </div>
       </div>
     </aside>
+  </div>
+
+  <!-- Workspace Folder Picker Modal -->
+  <div id="workspace-modal" class="modal-overlay" hidden role="dialog" aria-modal="true" aria-labelledby="workspace-modal-title">
+    <div class="modal-card">
+      <div class="modal-head">
+        <span id="workspace-modal-title" class="section-title">Select Target Workspace</span>
+        <button id="btn-close-workspace-modal" class="btn btn-xs btn-ghost" type="button">&#10005;</button>
+      </div>
+
+      <div class="modal-roots-bar">
+        <div id="workspace-quick-places" class="preset-row"></div>
+        <div id="workspace-roots" class="preset-row"></div>
+      </div>
+
+      <div class="input-row modal-path-bar">
+        <button id="btn-dir-up" class="btn btn-sm btn-ghost" type="button" title="Parent folder">&#8593; Up</button>
+        <input id="workspace-path-input" class="input" type="text" placeholder="Enter folder path..." />
+        <button id="btn-dir-go" class="btn btn-sm btn-ghost" type="button">Open</button>
+      </div>
+
+      <div id="workspace-dir-list" class="dir-list"></div>
+
+      <div class="modal-foot">
+        <div class="modal-selected">
+          <span class="muted">Selected:</span>
+          <code id="workspace-selected-preview">—</code>
+        </div>
+        <div class="modal-actions">
+          <button id="btn-cancel-workspace" class="btn btn-sm btn-ghost" type="button">Cancel</button>
+          <button id="btn-confirm-workspace" class="btn btn-sm btn-primary" type="button">Use This Workspace</button>
+        </div>
+      </div>
+    </div>
   </div>
 
   <script type="module" src="/static/app.js"></script>
