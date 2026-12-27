@@ -111,19 +111,20 @@ body {
 
 /* ── Executive Top Command Bar ───────────────────────────────────────────── */
 #topbar {
-  min-height: 52px;
+  min-height: 48px;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
-  padding: 5px 12px;
+  column-gap: 10px;
+  row-gap: 6px;
+  padding: 6px 12px;
   background: rgba(9, 15, 29, 0.94);
   border-bottom: 1px solid var(--border);
   box-shadow: 0 4px 20px rgba(0, 0, 0, 0.35), var(--highlight-top);
   backdrop-filter: blur(12px);
   z-index: 40;
   flex-shrink: 0;
-  flex-wrap: nowrap;
+  flex-wrap: wrap;
 }
 
 .brand-group,
@@ -138,14 +139,28 @@ body {
 
 .brand-group { flex-shrink: 0; }
 .telemetry-group {
-  flex: 1;
-  justify-content: center;
-  flex-wrap: nowrap;
-  overflow: hidden;
+  order: 3;
+  flex: 1 1 100%;
+  justify-content: space-between;
+  padding-top: 6px;
+  border-top: 1px solid rgba(148, 163, 184, 0.1);
+  overflow-x: auto;
+  scrollbar-width: none;
 }
+.telemetry-group::-webkit-scrollbar { display: none; }
 .topbar-actions {
   flex-shrink: 0;
   flex-wrap: nowrap;
+}
+
+@media (min-width: 1720px) {
+  .telemetry-group {
+    order: 0;
+    flex: 1 1 auto;
+    justify-content: center;
+    padding-top: 0;
+    border-top: none;
+  }
 }
 
 .brand-chip {
@@ -279,6 +294,7 @@ body {
   background: var(--input-bg);
   color: var(--fg);
   white-space: nowrap;
+  flex-shrink: 0;
   max-width: 210px;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -1547,18 +1563,16 @@ td { font-family: var(--mono); font-size: 11px; }
 @media (max-width: 767px) {
   #topbar {
     padding: 6px 10px;
-    gap: 6px;
+    row-gap: 6px;
   }
   .brand-group { width: 100%; justify-content: space-between; flex-wrap: wrap; }
   .telemetry-group {
     width: 100%;
     order: 2;
     justify-content: flex-start;
-    flex-wrap: nowrap;
-    overflow-x: auto;
-    scrollbar-width: none;
+    padding-top: 5px;
+    border-top: 1px solid rgba(148, 163, 184, 0.1);
   }
-  .telemetry-group::-webkit-scrollbar { display: none; }
   #events-sparkline { display: none; }
   .topbar-actions {
     width: 100%;
