@@ -116,6 +116,8 @@ def inspect_log_chunk(text: str) -> dict[str, Any]:
         line = raw_line.strip()
         if not line:
             continue
+        if line.startswith("[MESI ORCHESTRATOR]") or line.startswith("====="):
+            continue
         if not detected_session_id:
             sm = _SESSION_ID_RE.search(line)
             if sm and ("sessionID" in line or "session" in line.lower()):
@@ -742,39 +744,59 @@ class AgentOrchestrator:
             return False
 
     @staticmethod
+    @staticmethod
+    def _default_opencode_db_path() -> Path:
+        xdg_data = os.getenv("XDG_DATA_HOME", "").strip()
+        if xdg_data:
+            return Path(xdg_data) / "opencode" / "opencode.db"
+        return Path.home() / ".local" / "share" / "opencode" / "opencode.db"
+
+    @staticmethod
     async def _discover_session_id(
-        exe: str, repo_dir: Path, session_title: str
+        exe: str,
+        repo_dir: Path,
+        session_title: str,
+        db_path: Path | None = None,
     ) -> str:
-        """Resolve OpenCode ses_... ID created with `session_title`, returning '' if unavailable."""
+        """Resolve OpenCode ses_... ID from SQLite without spawning opencode CLI/service."""
         if not session_title or "opencode" not in Path(exe).name.lower():
             return ""
-        try:
-            proc = await asyncio.create_subprocess_exec(
-                exe,
-                "session",
-                "list",
-                "-n",
-                "25",
-                "--format",
-                "json",
-                cwd=str(repo_dir),
-                stdin=asyncio.subprocess.DEVNULL,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.DEVNULL,
-            )
-            stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=3.5)
-            if proc.returncode != 0 or not stdout:
+        candidate_db = (
+            db_path
+            if db_path is not None
+            else AgentOrchestrator._default_opencode_db_path()
+        )
+        if not candidate_db.is_file():
+            return ""
+        target_dir = Path(repo_dir).resolve().as_posix().rstrip("/").lower()
+
+        def _query() -> str:
+            conn: sqlite3.Connection | None = None
+            try:
+                uri = f"{candidate_db.resolve().as_uri()}?mode=ro"
+                conn = sqlite3.connect(uri, uri=True, timeout=1.5)
+                rows = conn.execute(
+                    "SELECT id, directory FROM session_v2 "
+                    "WHERE title = ? ORDER BY time_updated DESC LIMIT 10",
+                    (session_title,),
+                ).fetchall()
+                for sid, raw_dir in rows:
+                    row_dir = str(raw_dir or "").replace("\\", "/").rstrip("/").lower()
+                    if row_dir == target_dir and sid:
+                        return str(sid).strip()
+                if rows and rows[0][0]:
+                    return str(rows[0][0]).strip()
+            except sqlite3.Error:
                 return ""
-            items = json.loads(stdout.decode("utf-8", errors="replace"))
-            if isinstance(items, list):
-                for entry in items:
-                    if isinstance(entry, dict) and entry.get("title") == session_title:
-                        sid = str(entry.get("id") or "").strip()
-                        if sid:
-                            return sid
+            finally:
+                if conn is not None:
+                    conn.close()
+            return ""
+
+        try:
+            return await asyncio.to_thread(_query)
         except Exception:
-            pass
-        return ""
+            return ""
 
     @staticmethod
     def _build_agent_command(
@@ -811,15 +833,28 @@ class AgentOrchestrator:
         chain = [primary_model]
         if not auto_fallback:
             return chain
-        candidates = (
-            list(explicit_fallbacks)
-            if explicit_fallbacks
-            else self._get_models_fast()
-        )
-        for cand in candidates:
+        if explicit_fallbacks:
+            for cand in explicit_fallbacks:
+                m = str(cand or "").strip()
+                if m and m not in chain:
+                    chain.append(m)
+            return chain
+
+        primary_provider = extract_provider(primary_model)
+        cross_provider: list[str] = []
+        same_provider: list[str] = []
+        for cand in self._get_models_fast():
             m = str(cand or "").strip()
-            if m and m not in chain:
-                chain.append(m)
+            if not m or m in chain:
+                continue
+            if extract_provider(m) != primary_provider:
+                if m not in cross_provider:
+                    cross_provider.append(m)
+            else:
+                if m not in same_provider:
+                    same_provider.append(m)
+        chain.extend(cross_provider)
+        chain.extend(same_provider)
         return chain
 
     @staticmethod
@@ -1582,13 +1617,15 @@ class AgentOrchestrator:
                 state["cooldown_secs"] = round(wait_s, 1)
                 state["wait_reason"] = wait_reason
 
+                safe_reason = reason_str[:120].replace("\r", " ").replace("\n", " ")
                 try:
                     with open(log_path, "a", encoding="utf-8", errors="replace") as lf:
                         lf.write(
-                            f"\n[MESI ORCHESTRATOR] Rate limit detected ({reason_str[:120]}). "
+                            f"\n[MESI ORCHESTRATOR] Rate limit detected ({safe_reason}). "
                             f"Entering cooldown for {wait_s:.1f}s before retry {attempt + 1}/{max_retries} "
                             f"(next_model={next_model})...\n"
                         )
+                    log_offset = log_path.stat().st_size
                 except OSError:
                     pass
 

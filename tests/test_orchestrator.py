@@ -6,6 +6,7 @@ import asyncio
 import json
 import os
 from pathlib import Path
+import sqlite3
 import sys
 import tempfile
 import textwrap
@@ -554,3 +555,162 @@ def test_workspace_selection_no_recommendations_and_directory_browsing(
     expected_posix = str(proj_git.resolve()).replace("\\", "/")
     assert srv_env["MESI_REPO_ROOT"] == expected_posix
     assert srv_env["MESI_SQLITE_PATH"] == f"{expected_posix}/.mesi_wal.db"
+
+
+def test_orchestrator_banners_ignored_and_cross_provider_fallback_order(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    banner_chunk = (
+        '[MESI ORCHESTRATOR] Rate limit detected (Provider request failed with HTTP 429: {"status":429,"Retry-After: 90"}). '
+        "Entering cooldown for 180.0s before retry 2/3 (next_model=nvidia/x)...\n"
+        "===== [MESI ORCHESTRATOR] RETRY ATTEMPT 2 (model=nvidia/x, session=fresh) =====\n"
+        "[MESI ORCHESTRATOR] Queued agent-2 (model=nvidia/x)\n"
+    )
+    info = inspect_log_chunk(banner_chunk)
+    assert info["rate_limit_hits"] == 0
+    assert info["transient_hits"] == 0
+    assert info["fatal_errors"] == []
+    assert info["retry_after_s"] is None
+
+    orch = AgentOrchestrator(repo_root=tmp_path)
+    monkeypatch.setattr(
+        orch,
+        "_get_models_fast",
+        lambda: [
+            "nvidia/m1",
+            "nvidia/m2",
+            "nvidia/m3",
+            "opencode/free-backup",
+            "anthropic/claude-haiku",
+        ],
+    )
+    # Auto-discovered fallback prioritizes cross-provider models ahead of same-provider models
+    auto_chain = orch._build_fallback_chain("nvidia/m1", None, True)
+    assert auto_chain == [
+        "nvidia/m1",
+        "opencode/free-backup",
+        "anthropic/claude-haiku",
+        "nvidia/m2",
+        "nvidia/m3",
+    ]
+    # Caller-provided explicit fallback order stays intact
+    explicit_chain = orch._build_fallback_chain(
+        "nvidia/m1", ["nvidia/m2", "opencode/free-backup"], True
+    )
+    assert explicit_chain == ["nvidia/m1", "nvidia/m2", "opencode/free-backup"]
+
+
+@pytest.mark.asyncio
+async def test_retry_log_offset_does_not_retrigger_on_cooldown_banner(
+    tmp_path: Path, bus_store: BusStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    monkeypatch.setenv("MESI_LOG_DIR", str(tmp_path / "logs"))
+
+    state_file = tmp_path / "calls.txt"
+    shim = _write_mock_cli(
+        tmp_path,
+        f"""
+        from pathlib import Path
+        import sys
+        p = Path(r"{state_file}")
+        count = int(p.read_text(encoding="utf-8")) if p.exists() else 0
+        count += 1
+        p.write_text(str(count), encoding="utf-8")
+        if count == 1:
+            print('Provider request failed with HTTP 429: {{"status":429,"title":"Too Many Requests"}}', flush=True)
+            sys.exit(1)
+        print("Attempt 2 succeeded cleanly without throttling", flush=True)
+        sys.exit(0)
+        """,
+    )
+
+    orch = AgentOrchestrator(repo_root=repo)
+    monkeypatch.setattr(orch, "_discover_opencode_exe", lambda: sys.executable)
+    monkeypatch.setattr(
+        AgentOrchestrator,
+        "_build_agent_command",
+        staticmethod(
+            lambda exe, model, prompt, session_id="", session_title="": [
+                exe,
+                str(shim),
+                "--model",
+                model,
+                prompt,
+            ]
+        ),
+    )
+
+    try:
+        await orch.launch_fleet(
+            repo_dir=str(repo),
+            count=1,
+            model="nvidia/primary",
+            timeout_secs=15,
+            auto_setup_config=False,
+            auto_fallback=False,
+            stagger_secs=0.0,
+            max_retries=2,
+            base_cooldown_secs=0.5,
+            rate_limit_grace_secs=0.5,
+            agents=[{"agent_id": "banner-safe", "prompt": "run twice"}],
+            store=bus_store,
+        )
+        done = await _wait_until(
+            lambda: orch.agent_states["banner-safe"]["status"] == "completed",
+            timeout_s=10.0,
+        )
+        assert done, f"State: {orch.agent_states['banner-safe']}"
+        log_text = Path(orch.agent_states["banner-safe"]["log_file"]).read_text(encoding="utf-8")
+        assert "[MESI ORCHESTRATOR] Rate limit detected" in log_text
+        assert orch.agent_states["banner-safe"]["retry_attempt"] == 1
+        assert orch.agent_states["banner-safe"]["rate_limit_hits"] == 1
+    finally:
+        await orch.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_discover_session_id_reads_sqlite_without_spawning_cli(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "debate_ws"
+    other = tmp_path / "other_ws"
+    repo.mkdir()
+    other.mkdir()
+
+    db_path = tmp_path / "opencode.db"
+    conn = sqlite3.connect(str(db_path))
+    conn.execute(
+        "CREATE TABLE session_v2 (id TEXT PRIMARY KEY, title TEXT, directory TEXT, time_updated INTEGER)"
+    )
+    conn.execute(
+        "INSERT INTO session_v2 VALUES (?, ?, ?, ?)",
+        ("ses_wrong_dir", "mesi:agent-1:abcd1234", str(other.resolve()).replace("\\", "/"), 200),
+    )
+    conn.execute(
+        "INSERT INTO session_v2 VALUES (?, ?, ?, ?)",
+        ("ses_older_match", "mesi:agent-1:abcd1234", str(repo.resolve()).replace("\\", "/"), 100),
+    )
+    conn.execute(
+        "INSERT INTO session_v2 VALUES (?, ?, ?, ?)",
+        ("ses_latest_match", "mesi:agent-1:abcd1234", str(repo.resolve()).replace("\\", "/"), 300),
+    )
+    conn.commit()
+    conn.close()
+
+    async def _forbid_subprocess(*args, **kwargs):
+        raise AssertionError("Must not invoke opencode CLI subprocess")
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", _forbid_subprocess)
+
+    sid = await AgentOrchestrator._discover_session_id(
+        r"C:\bin\opencode.exe", repo, "mesi:agent-1:abcd1234", db_path=db_path
+    )
+    assert sid == "ses_latest_match"
+
+    missing = await AgentOrchestrator._discover_session_id(
+        r"C:\bin\opencode.exe", repo, "mesi:agent-missing:0000", db_path=db_path
+    )
+    assert missing == ""
+
