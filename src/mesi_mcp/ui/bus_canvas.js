@@ -64,6 +64,10 @@ export class MesiBusCanvas {
       I: "#f43f5e",
       GUIDANCE: "#34d399",
       INTENT: "#38bdf8",
+      CONTEXT: "#22d3ee",
+      HANDOFF: "#a78bfa",
+      AGENT_PAUSED: "#f43f5e",
+      AGENT_RESUMED: "#34d399",
       READ: "#f59e0b",
       TOMBSTONE: "#f43f5e",
       AGENT_RATE_LIMITED: "#f59e0b",
@@ -80,10 +84,13 @@ export class MesiBusCanvas {
       invalidations: {},
       events: [],
     };
+    this.graphData = { nodes: [], edges: [] };
     this.showFiles = true;
+    this.showGraph = true;
     this.selectedId = null;
     this.agentNodes = [];
     this.fileNodes = [];
+    this.graphEdges = [];
     this.commEdges = [];
     this.packets = [];
     this.shockwaves = [];
@@ -116,6 +123,16 @@ export class MesiBusCanvas {
     this._layout();
   }
 
+  setShowGraph(show) {
+    this.showGraph = Boolean(show);
+    this._layout();
+  }
+
+  setGraphData(graphData) {
+    this.graphData = graphData || { nodes: [], edges: [] };
+    this._layout();
+  }
+
   updateState(snapshot) {
     this.snapshot = snapshot || this.snapshot;
     this._layout();
@@ -131,20 +148,31 @@ export class MesiBusCanvas {
 
     const src = this.agentNodes.find((n) => n.id === senderId) || null;
     const hub = { x: this.viewWidth * 0.5, y: this.viewHeight * 0.52 };
+    const originFile = filePath ? this.fileNodes.find((f) => f.id === filePath) : null;
     const start = src ? { x: src.x, y: src.y } : hub;
 
     let color = this.colors[type] || this.colors.E;
     if (type === "AST_SIG_CHANGED" || type === "MESI_INVALIDATE") color = this.colors.I;
 
     if (type === "AST_SIG_CHANGED" || type === "MESI_INVALIDATE" || type === "TOMBSTONE") {
+      const waveOrigin = originFile || src || hub;
       this.shockwaves.push({
-        x: src ? src.x : hub.x,
-        y: src ? src.y : hub.y,
+        x: waveOrigin.x,
+        y: waveOrigin.y,
         r: 18,
         maxR: Math.max(this.viewWidth, this.viewHeight) * 0.45,
         alpha: 0.9,
         color: this.colors.I,
       });
+      // Reverse-BFS multi-hop blast shockwave packets along affected dependent files
+      const affected = Array.isArray(p.affected_files) ? p.affected_files : [];
+      for (const depPath of affected) {
+        if (!depPath || depPath === filePath) continue;
+        const depNode = this.fileNodes.find((f) => f.id === depPath);
+        if (depNode) {
+          this.packets.push(this._makePacket({ x: waveOrigin.x, y: waveOrigin.y }, { x: depNode.x, y: depNode.y }, this.colors.I, true));
+        }
+      }
     }
 
     if (type === "GUIDANCE" && !targetId) {
@@ -221,8 +249,9 @@ export class MesiBusCanvas {
       const isWaiting = pStatus === "queued" || pStatus === "cooling_down" || pStatus === "retrying";
       const isRateLimited = Boolean((mgr && mgr.rate_limited) || ag.rate_limited || pStatus === "cooling_down");
 
+      const isPaused = Boolean(ag.paused || (mgr && mgr.paused) || ag.state === "paused");
       let mesi = "S";
-      if (ag.state === "invalid" || ag.invalidations > 0) mesi = "I";
+      if (isPaused || ag.state === "invalid" || ag.invalidations > 0) mesi = "I";
       else if (ag.state === "exclusive" || ag.leases > 0) mesi = "E";
       else if (ag.state === "modified") mesi = "M";
 
@@ -234,6 +263,7 @@ export class MesiBusCanvas {
         mesi,
         running: isRunning,
         waiting: isWaiting,
+        paused: isPaused,
         rateLimited: isRateLimited,
         processStatus: pStatus,
         msgs: msgCounts.get(ag.id) || 0,
@@ -270,6 +300,22 @@ export class MesiBusCanvas {
     }
 
     const files = Array.from(fileMap.values()).slice(0, 7);
+    if (this.showGraph && files.length < 7 && Array.isArray(this.graphData?.nodes)) {
+      const seenFiles = new Set(files.map((x) => x.file));
+      for (const gn of this.graphData.nodes) {
+        if (files.length >= 7) break;
+        if (gn.rel_path && !seenFiles.has(gn.rel_path)) {
+          seenFiles.add(gn.rel_path);
+          files.push({
+            file: gn.rel_path,
+            readers: [],
+            leases: [],
+            invalidations: [],
+            degree: gn.degree || 0,
+          });
+        }
+      }
+    }
     const fn = files.length;
     const fSpanW = Math.max(240, w - 80);
     const fNodeW = Math.min(176, Math.max(118, fSpanW / Math.max(fn, 1) - 16));
@@ -351,6 +397,25 @@ export class MesiBusCanvas {
     }
 
     this.commEdges = Array.from(edgeMap.values());
+
+    // Extract visible file-to-file Code Property Graph dependency edges
+    const visibleGraphEdges = [];
+    if (this.showGraph && this.showFiles && Array.isArray(this.graphData?.edges)) {
+      const gNodes = new Map((this.graphData.nodes || []).map((n) => [n.id, n]));
+      const seenPairs = new Set();
+      for (const ge of this.graphData.edges) {
+        const sRel = gNodes.get(ge.src)?.rel_path || (ge.src.startsWith("file:") ? ge.src.slice(5) : ge.src.split(":")[1]);
+        const dRel = gNodes.get(ge.dst)?.rel_path || (ge.dst.startsWith("file:") ? ge.dst.slice(5) : ge.dst.split(":")[1]);
+        const sNode = sRel ? fileNodeMap.get(sRel) : null;
+        const dNode = dRel ? fileNodeMap.get(dRel) : null;
+        if (!sNode || !dNode || sNode === dNode) continue;
+        const gk = `${sRel}->${dRel}:${ge.kind}`;
+        if (seenPairs.has(gk)) continue;
+        seenPairs.add(gk);
+        visibleGraphEdges.push({ fromNode: sNode, toNode: dNode, kind: ge.kind });
+      }
+    }
+    this.graphEdges = visibleGraphEdges;
   }
 
   _edgeCurve(edge) {
@@ -439,6 +504,32 @@ export class MesiBusCanvas {
     ctx.font = "700 9px monospace";
     ctx.textAlign = "center";
     ctx.fillText("MESI BUS", hubX, hubY + 3);
+
+    // Draw Code Property Graph file dependency arcs (IMPORTS / CALLS / INHERITS / TESTS)
+    if (this.showGraph && this.graphEdges.length > 0) {
+      for (const ge of this.graphEdges) {
+        const x0 = ge.fromNode.x;
+        const y0 = ge.fromNode.y - ge.fromNode.h * 0.5;
+        const x2 = ge.toNode.x;
+        const y2 = ge.toNode.y - ge.toNode.h * 0.5;
+        const cx = (x0 + x2) * 0.5;
+        const cy = Math.min(y0, y2) - Math.min(54, Math.abs(x2 - x0) * 0.18 + 20);
+        ctx.save();
+        ctx.strokeStyle =
+          ge.kind === "CALLS"
+            ? "rgba(34, 211, 238, 0.45)"
+            : ge.kind === "TESTS"
+              ? "rgba(167, 139, 250, 0.4)"
+              : "rgba(148, 163, 184, 0.3)";
+        ctx.lineWidth = 1.25;
+        ctx.setLineDash([3, 3]);
+        ctx.beginPath();
+        ctx.moveTo(x0, y0);
+        ctx.quadraticCurveTo(cx, cy, x2, y2);
+        ctx.stroke();
+        ctx.restore();
+      }
+    }
 
     // Draw Communication Edges
     for (const edge of this.commEdges) {
@@ -595,15 +686,17 @@ export class MesiBusCanvas {
           : this.colors.muted;
     ctx.font = "10px monospace";
     ctx.textAlign = "left";
-    const st = node.processStatus === "cooling_down"
-      ? "COOLDOWN"
-      : node.processStatus === "queued"
-        ? "QUEUED"
-        : node.rateLimited
-          ? "429 WAIT"
-          : node.running
-            ? "RUNNING"
-            : node.lastAction || `L:${node.data.leases} R:${node.data.readers}`;
+    const st = node.paused
+      ? "PAUSED"
+      : node.processStatus === "cooling_down"
+        ? "COOLDOWN"
+        : node.processStatus === "queued"
+          ? "QUEUED"
+          : node.rateLimited
+            ? "429 WAIT"
+            : node.running
+              ? "RUNNING"
+              : node.lastAction || `L:${node.data.leases} R:${node.data.readers}`;
     ctx.fillText(`${st} · ${node.msgs} msg`, x0 + 12, y0 + 42);
   }
 
@@ -664,6 +757,10 @@ export class SequenceTimelineRenderer {
       muted: "#94a3b8",
       INTENT: "#38bdf8",
       GUIDANCE: "#34d399",
+      CONTEXT: "#22d3ee",
+      HANDOFF: "#a78bfa",
+      AGENT_PAUSED: "#f43f5e",
+      AGENT_RESUMED: "#34d399",
       AST_SIG_CHANGED: "#f43f5e",
       MESI_INVALIDATE: "#f43f5e",
       TOMBSTONE: "#f43f5e",

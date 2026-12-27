@@ -41,6 +41,18 @@
           <span class="metric-label">EVT/MIN</span>
           <strong id="events-per-min" class="metric-value">0</strong>
         </div>
+        <div class="metric-chip" title="Semantic conflicts & unauthorized writes blocked preemptively">
+          <span class="metric-label">PREEMPTED</span>
+          <strong id="roi-preempted" class="metric-value accent-amber">0</strong>
+        </div>
+        <div class="metric-chip" title="Peer invalidations propagated via reverse-BFS blast radius">
+          <span class="metric-label">BLAST</span>
+          <strong id="roi-blast" class="metric-value accent-rose">0</strong>
+        </div>
+        <div class="metric-chip" title="Estimated tokens saved by surgical bus_context graph slicing">
+          <span class="metric-label">TOKENS SAVED</span>
+          <strong id="roi-tokens-saved" class="metric-value accent-green">0</strong>
+        </div>
         <canvas id="events-sparkline" width="96" height="24" title="Events per minute sparkline"></canvas>
       </div>
 
@@ -178,6 +190,7 @@
         <div class="workspace-meta">
           <span id="symbol-counter" class="pill pill-muted">0 SYMBOLS</span>
           <span id="comms-stats-pill" class="pill pill-info">0 msgs</span>
+          <button id="toggle-show-graph" class="btn btn-xs btn-ghost active" type="button">Graph: ON</button>
           <button id="toggle-show-files" class="btn btn-xs btn-ghost active" type="button">Files: ON</button>
         </div>
       </div>
@@ -287,6 +300,8 @@
         <button class="chip active" data-filter="ALL" type="button">ALL</button>
         <button class="chip" data-filter="GUIDANCE" type="button">GUIDANCE</button>
         <button class="chip" data-filter="INTENT" type="button">INTENT</button>
+        <button class="chip" data-filter="CONTEXT" type="button">CONTEXT</button>
+        <button class="chip" data-filter="HANDOFF" type="button">HANDOFF</button>
         <button class="chip" data-filter="AST_SIG_CHANGED" type="button">AST_DIFF</button>
         <button class="chip" data-filter="RATE_LIMIT" type="button">RATE_LIMIT</button>
         <button class="chip" data-filter="TOMBSTONE" type="button">TOMBSTONE</button>
@@ -296,6 +311,23 @@
         <select id="agent-filter" class="input select-xs">
           <option value="ALL">ALL AGENTS</option>
         </select>
+      </div>
+
+      <div id="human-guide-bar" class="human-guide-bar">
+        <div class="guide-row-top">
+          <span class="guide-label">Operator Injection</span>
+          <select id="guide-target" class="input select-xs">
+            <option value="ALL">All Running Agents</option>
+          </select>
+        </div>
+        <div class="input-row">
+          <input id="guide-msg-input" class="input" type="text" placeholder="Inject live guidance into next [BUS_DELTA]..." />
+          <button id="btn-send-guide" class="btn btn-xs btn-accent-outline" type="button">Inject</button>
+        </div>
+        <div class="guide-row-wal">
+          <input id="guide-fact-key" class="input" type="text" placeholder="Optional WAL key (e.g. arch/rule)" />
+          <input id="guide-fact-val" class="input" type="text" placeholder="WAL value" />
+        </div>
       </div>
 
       <div id="feed" class="feed-list"></div>

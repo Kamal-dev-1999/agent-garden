@@ -26,6 +26,9 @@ const dom = {
   runningCount: document.getElementById("running-count"),
   activeAgents: document.getElementById("active-agents"),
   eventsPerMin: document.getElementById("events-per-min"),
+  roiPreempted: document.getElementById("roi-preempted"),
+  roiBlast: document.getElementById("roi-blast"),
+  roiTokensSaved: document.getElementById("roi-tokens-saved"),
   eventsSparkline: document.getElementById("events-sparkline"),
 
   btnStopAll: document.getElementById("btn-stop-all"),
@@ -84,6 +87,7 @@ const dom = {
   sequenceCanvas: document.getElementById("sequence-canvas"),
   symbolCounter: document.getElementById("symbol-counter"),
   commsStatsPill: document.getElementById("comms-stats-pill"),
+  toggleShowGraph: document.getElementById("toggle-show-graph"),
   toggleShowFiles: document.getElementById("toggle-show-files"),
 
   commsPairFilter: document.getElementById("comms-pair-filter"),
@@ -109,6 +113,11 @@ const dom = {
   railCount: document.getElementById("rail-count"),
   filterChips: document.getElementById("filter-chips"),
   agentFilter: document.getElementById("agent-filter"),
+  guideTarget: document.getElementById("guide-target"),
+  guideMsgInput: document.getElementById("guide-msg-input"),
+  guideFactKey: document.getElementById("guide-fact-key"),
+  guideFactVal: document.getElementById("guide-fact-val"),
+  btnSendGuide: document.getElementById("btn-send-guide"),
   feed: document.getElementById("feed"),
 
   inspector: document.getElementById("inspector"),
@@ -144,6 +153,8 @@ let activeTab = "graph";
 let paused = false;
 let autoScrollLogs = true;
 let showFiles = true;
+let showGraph = true;
+let lastGraphNodeCount = -1;
 let selectedLogAgent = "";
 let logPollHandle = null;
 let reconnectDelay = 800;
@@ -394,6 +405,7 @@ async function checkRepo() {
     }
     if (dom.repoDirInput) dom.repoDirInput.value = res.path;
     recordUserWorkspace(res.path);
+    refreshGraphOverlay(res.path);
     const flags = [
       res.is_git ? "git ok" : "no .git",
       res.has_opencode_json ? "opencode.json ok" : "needs opencode.json (auto-init ready)",
@@ -545,33 +557,39 @@ function renderFleetRoster(snapshot) {
   dom.fleetRoster.innerHTML = rows
     .map((a) => {
       const st = a.status || "external";
+      const isPaused = Boolean(a.paused);
       const isActive = activeStatuses.has(st);
       const isRateLimited = Boolean(a.rate_limited || st === "cooling_down");
-      const cardCls = isRateLimited && st === "running" ? `${st} rate_limited` : st;
-      let badgeLabel = st;
-      if (st === "cooling_down" && a.cooldown_until) {
+      const cardCls = isPaused ? `${st} paused` : (isRateLimited && st === "running" ? `${st} rate_limited` : st);
+      let badgeLabel = isPaused ? "paused" : st;
+      if (!isPaused && st === "cooling_down" && a.cooldown_until) {
         const rem = Math.max(0, Math.ceil(a.cooldown_until - nowSec));
         badgeLabel = `cooldown ${rem}s`;
-      } else if (st === "running" && a.rate_limited) {
+      } else if (!isPaused && st === "running" && a.rate_limited) {
         badgeLabel = `429 retry`;
-      } else if (st === "queued") {
+      } else if (!isPaused && st === "queued") {
         badgeLabel = "queued";
       }
 
       const badgeCls =
-        st === "running" && a.rate_limited
-          ? "warning"
-          : st === "running"
-            ? "online"
-            : st === "cooling_down" || st === "retrying"
-              ? "warning"
-              : st === "queued"
-                ? "queued"
-                : st === "completed"
-                  ? "completed"
-                  : st === "killed" || st === "failed" || st === "timed_out"
-                    ? "offline"
-                    : "idle";
+        isPaused
+          ? "offline"
+          : st === "running" && a.rate_limited
+            ? "warning"
+            : st === "running"
+              ? "online"
+              : st === "cooling_down" || st === "retrying"
+                ? "warning"
+                : st === "queued"
+                  ? "queued"
+                  : st === "completed"
+                    ? "completed"
+                    : st === "killed" || st === "failed" || st === "timed_out"
+                      ? "offline"
+                      : "idle";
+      const pauseBtn = isPaused
+        ? `<button class="btn btn-xs btn-accent-outline roster-resume" data-id="${escapeHtml(a.id)}" type="button">Resume</button>`
+        : `<button class="btn btn-xs btn-warn-outline roster-pause" data-id="${escapeHtml(a.id)}" type="button">Pause</button>`;
       const stopBtn =
         a.managed && isActive
           ? `<button class="btn btn-xs btn-danger roster-stop" data-id="${escapeHtml(a.id)}" type="button">Stop</button>`
@@ -606,6 +624,7 @@ function renderFleetRoster(snapshot) {
             <span>MSG:${a.msgs || 0}</span>
           </div>
           <div class="card-actions">
+            ${pauseBtn}
             ${logsBtn}
             ${stopBtn}
             ${relaunchBtn}
@@ -667,6 +686,10 @@ function renderPeerDialogues() {
         `;
       } else if (type === "TOMBSTONE") {
         body = `<div>${escapeHtml(p.summary || "")}</div><div class="diff-preview"><span class="diff-removed">${escapeHtml(p.error_sig || "")}</span></div>`;
+      } else if (type === "CONTEXT") {
+        body = `<div>Sliced CPG query <strong>${escapeHtml(p.query || "")}</strong></div><div class="muted">${escapeHtml(p.tokens_used || 0)} tok used · ${escapeHtml(p.tokens_saved_est || 0)} tok saved</div>`;
+      } else if (type === "HANDOFF") {
+        body = `<div><strong>Handoff:</strong> ${escapeHtml(p.summary || "")}</div><div class="muted">Next: ${escapeHtml(p.next_step || "")}</div>`;
       } else if (type === "AGENT_RATE_LIMITED") {
         body = `<div>HTTP 429 on <strong>${escapeHtml(p.model || p.provider || "")}</strong> (hits=${escapeHtml(p.hits || 1)})</div><div class="muted">${escapeHtml(p.reason || "")}</div>`;
       } else if (type === "AGENT_COOLDOWN") {
@@ -738,6 +761,10 @@ function renderFeed() {
         body = `<strong>${escapeHtml(p.file || "")}:${escapeHtml(p.symbol || "")}</strong><div>${escapeHtml(p.plan || "")}</div>`;
       } else if (type === "GUIDANCE") {
         body = `${p.target ? `<span class="muted">to ${escapeHtml(p.target)}:</span> ` : ""}${escapeHtml(p.msg || "")}`;
+      } else if (type === "CONTEXT") {
+        body = `<strong>${escapeHtml(p.query || "graph slice")}</strong><div>${escapeHtml(p.tokens_used || 0)} tok used (${escapeHtml(p.tokens_saved_est || 0)} saved)</div>`;
+      } else if (type === "HANDOFF") {
+        body = `<div>${escapeHtml(p.summary || "")}</div><div class="muted">next: ${escapeHtml(p.next_step || "")}</div>`;
       } else if (type === "TOMBSTONE") {
         body = `<div>${escapeHtml(p.summary || "")}</div><div class="diff-removed">${escapeHtml(p.error_sig || "")}</div>`;
       } else {
@@ -880,12 +907,40 @@ function updateSparkline() {
   ctx.stroke();
 }
 
+function formatTokens(n) {
+  const num = Number(n || 0);
+  if (num >= 1000000) return `${(num / 1000000).toFixed(1)}M`;
+  if (num >= 1000) return `${(num / 1000).toFixed(1)}k`;
+  return String(num);
+}
+
+async function refreshGraphOverlay(repoDir = "") {
+  try {
+    const params = repoDir ? { repo_dir: repoDir } : null;
+    const g = await apiGet("/api/graph", params);
+    if (busCanvas) busCanvas.setGraphData(g);
+  } catch {
+    // Non-fatal while repo not yet indexed
+  }
+}
+
 function renderSnapshot(data) {
   currentSnapshot = data || currentSnapshot;
   leaseSnapshotMs = Date.now();
 
   if (dom.activeAgents) dom.activeAgents.textContent = String((currentSnapshot.agents || []).length);
   if (dom.symbolCounter) dom.symbolCounter.textContent = `${currentSnapshot.symbol_count || 0} SYMBOLS`;
+
+  const tel = currentSnapshot.telemetry || {};
+  if (dom.roiPreempted) dom.roiPreempted.textContent = String(tel.conflicts_preempted || 0);
+  if (dom.roiBlast) dom.roiBlast.textContent = String(tel.blast_invalidations || 0);
+  if (dom.roiTokensSaved) dom.roiTokensSaved.textContent = formatTokens(tel.tokens_saved_est || 0);
+
+  const gnCount = Number(tel.graph_nodes || 0);
+  if (gnCount !== lastGraphNodeCount) {
+    lastGraphNodeCount = gnCount;
+    refreshGraphOverlay(dom.repoDirInput?.value.trim() || "");
+  }
 
   const agentIds = new Set((currentSnapshot.agents || []).map((a) => a.id));
   for (const m of currentSnapshot.managed_agents || []) agentIds.add(m.id);
@@ -897,6 +952,7 @@ function renderSnapshot(data) {
   for (const [sel, fallback] of [
     [dom.agentFilter, "ALL AGENTS"],
     [dom.commsPairFilter, "All Agents & Peers"],
+    [dom.guideTarget, "All Running Agents"],
   ]) {
     if (!sel) continue;
     const prev = sel.value || "ALL";
@@ -1224,6 +1280,32 @@ function bindEvents() {
       openLogsForAgent(logsBtn.dataset.id || "");
       return;
     }
+    const pauseBtn = ev.target.closest(".roster-pause");
+    if (pauseBtn) {
+      const aid = pauseBtn.dataset.id || "";
+      pauseBtn.disabled = true;
+      try {
+        await apiPost(`/api/agents/${encodeURIComponent(aid)}/pause`);
+        const snap = await apiGet("/api/snapshot");
+        renderSnapshot(snap);
+      } catch (err) {
+        setFeedback(`Pause failed: ${err.message}`, "err");
+      }
+      return;
+    }
+    const resumeBtn = ev.target.closest(".roster-resume");
+    if (resumeBtn) {
+      const aid = resumeBtn.dataset.id || "";
+      resumeBtn.disabled = true;
+      try {
+        await apiPost(`/api/agents/${encodeURIComponent(aid)}/resume`);
+        const snap = await apiGet("/api/snapshot");
+        renderSnapshot(snap);
+      } catch (err) {
+        setFeedback(`Resume failed: ${err.message}`, "err");
+      }
+      return;
+    }
     const stopBtn = ev.target.closest(".roster-stop");
     if (stopBtn) {
       const aid = stopBtn.dataset.id || "";
@@ -1350,6 +1432,39 @@ function bindEvents() {
     updateSparkline();
     renderPeerDialogues();
     renderFeed();
+  });
+
+  dom.toggleShowGraph?.addEventListener("click", () => {
+    showGraph = !showGraph;
+    dom.toggleShowGraph.textContent = showGraph ? "Graph: ON" : "Graph: OFF";
+    dom.toggleShowGraph.classList.toggle("active", showGraph);
+    if (busCanvas) busCanvas.setShowGraph(showGraph);
+  });
+
+  dom.btnSendGuide?.addEventListener("click", async () => {
+    const msg = dom.guideMsgInput?.value.trim() || "";
+    if (!msg) return;
+    const target = dom.guideTarget?.value || "ALL";
+    const fact_key = dom.guideFactKey?.value.trim() || "";
+    const fact_val = dom.guideFactVal?.value.trim() || "";
+    dom.btnSendGuide.disabled = true;
+    try {
+      await apiPost("/api/guide", { msg, target, fact_key, fact_val });
+      if (dom.guideMsgInput) dom.guideMsgInput.value = "";
+      if (dom.guideFactKey) dom.guideFactKey.value = "";
+      if (dom.guideFactVal) dom.guideFactVal.value = "";
+      setFeedback(`Injected guidance (${target}).`, "ok");
+    } catch (err) {
+      setFeedback(`Guidance inject failed: ${err.message}`, "err");
+    } finally {
+      dom.btnSendGuide.disabled = false;
+    }
+  });
+  dom.guideMsgInput?.addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter") {
+      ev.preventDefault();
+      dom.btnSendGuide?.click();
+    }
   });
 
   dom.toggleShowFiles?.addEventListener("click", () => {

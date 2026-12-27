@@ -26,6 +26,8 @@ AGENT_ID_RE = re.compile(r"^[a-zA-Z0-9._-]{1,64}$")
 ACTIVE_AGENT_STATUSES = frozenset({"queued", "running", "cooling_down", "retrying"})
 
 DEFAULT_MODELS = [
+    "opencode/deepseek-v4.1-flash-free",
+    "opencode/mimo-v2.6-flash-free",
     "nvidia/nvidia/nemotron-3.5-lightning-30b-a3b",
     "nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b",
     "nvidia/z-ai/glm-5.3-flash",
@@ -338,6 +340,7 @@ class AgentOrchestrator:
             or os.getenv("MESI_REPO_ROOT", "").strip()
         )
         self._watcher_proc: subprocess.Popen | None = None
+        self._watcher_log_handle: Any = None
         self.watcher_info: dict[str, Any] = {
             "status": "stopped",
             "pid": None,
@@ -624,6 +627,7 @@ class AgentOrchestrator:
                 r"C:\Windows\System32\cmd.exe",
                 "/c",
                 "npx",
+                "--prefer-offline",
                 "-y",
                 "@modelcontextprotocol/server-filesystem",
                 repo_posix,
@@ -632,52 +636,81 @@ class AgentOrchestrator:
             npx_exe = shutil.which("npx") or "npx"
             fs_cmd = [
                 npx_exe,
+                "--prefer-offline",
                 "-y",
                 "@modelcontextprotocol/server-filesystem",
                 repo_posix,
             ]
 
         opencode_json = repo_path / "opencode.json"
-        if not opencode_json.exists():
-            cfg = {
-                "$schema": "https://opencode.ai/config.json",
-                "mcp": {
-                    "servers": {
-                        "mesi-bus": {
-                            "type": "local",
-                            "codemode": False,
-                            "command": [
-                                uv_exe,
-                                "--directory",
-                                mesi_posix,
-                                "run",
-                                "python",
-                                "-m",
-                                "mesi_mcp.proxy",
-                                "auto",
-                                *fs_cmd,
-                            ],
-                            "environment": {
-                                "MESI_REPO_ROOT": repo_posix,
-                                "MESI_SQLITE_PATH": f"{repo_posix}/.mesi_wal.db",
-                            },
-                        }
-                    }
-                },
+        mesi_bus_env = {
+            "MESI_REPO_ROOT": repo_posix,
+            "MESI_SQLITE_PATH": f"{repo_posix}/.mesi/state.db",
+        }
+        mesi_bus_cmd = [
+            uv_exe,
+            "--directory",
+            mesi_posix,
+            "run",
+            "python",
+            "-m",
+            "mesi_mcp.proxy",
+            "auto",
+            *fs_cmd,
+        ]
+        if opencode_json.exists():
+            try:
+                existing = json.loads(
+                    opencode_json.read_text(encoding="utf-8-sig")
+                )
+                cfg = existing if isinstance(existing, dict) else {}
+            except (OSError, json.JSONDecodeError):
+                cfg = {}
+        else:
+            cfg = {}
+
+        if "$schema" not in cfg:
+            cfg["$schema"] = "https://opencode.ai/config.json"
+        mcp_block = cfg.get("mcp")
+        if not isinstance(mcp_block, dict):
+            mcp_block = {}
+            cfg["mcp"] = mcp_block
+        servers_block = mcp_block.get("servers")
+        if not isinstance(servers_block, dict):
+            servers_block = {}
+            mcp_block["servers"] = servers_block
+
+        prev_mesi = servers_block.get("mesi-bus")
+        merged_env = (
+            dict(prev_mesi.get("environment"))
+            if isinstance(prev_mesi, dict) and isinstance(prev_mesi.get("environment"), dict)
+            else {}
+        )
+        merged_env.update(mesi_bus_env)
+        entry = dict(prev_mesi) if isinstance(prev_mesi, dict) else {}
+        entry.update(
+            {
+                "type": "local",
+                "codemode": False,
+                "command": mesi_bus_cmd,
+                "environment": merged_env,
             }
-            opencode_json.write_text(
-                json.dumps(cfg, indent=2) + "\n", encoding="utf-8"
-            )
+        )
+        servers_block["mesi-bus"] = entry
+        opencode_json.write_text(
+            json.dumps(cfg, indent=2) + "\n", encoding="utf-8"
+        )
 
         agents_md = repo_path / "AGENTS.md"
         if not agents_md.exists():
             agents_md.write_text(
                 f"## Multi-Agent Bus Rules\n\n"
-                f"1. Use ONLY `mesi-bus` MCP tools (`list_directory`, `read_text_file`, `write_file`, `edit_file`, `bus_intent`, `bus_guide`, `bus_tombstone`) for exploring, reading, and editing files under `{repo_posix}`.\n"
-                f"2. Always call `bus_intent` to claim a lease on a relative POSIX `file` path + `symbol` BEFORE editing or writing a file.\n"
-                f"3. Obey any `[BUS_DELTA]` or `SEMANTIC_CONFLICT` message immediately; rebase cleanly instead of overwriting peers.\n"
-                f"4. Use `bus_guide` to broadcast interface contracts, ownership boundaries, and progress updates (`fact_key`/`fact_val`) so peers coordinate cleanly.\n"
-                f"5. Use `bus_tombstone` if an attempted change or verification fails.\n",
+                f"1. Use ONLY `mesi-bus` MCP tools (`bus_context`, `bus_partition`, `list_directory`, `read_text_file`, `write_file`, `edit_file`, `bus_intent`, `bus_guide`, `bus_handoff`, `bus_tombstone`) for exploring, reading, and editing files under `{repo_posix}`.\n"
+                f"2. Call `bus_context` FIRST instead of reading whole files so you receive only the relevant subgraph + 1-2 hop signatures.\n"
+                f"3. Always call `bus_intent` to claim a lease on a relative POSIX `file` path + `symbol` BEFORE editing or writing a file.\n"
+                f"4. Obey any `[BUS_DELTA]`, `LEASE_CONFLICT`, `SEMANTIC_CONFLICT`, or `[IMMUNE_TOMBSTONE]` immediately; rebase cleanly instead of overwriting peers.\n"
+                f"5. Use `bus_guide` (with optional `scope_glob`) to broadcast interface contracts, ownership boundaries, and progress updates (`fact_key`/`fact_val`). Call `bus_handoff` if approaching step/context limits.\n"
+                f"6. Use `bus_tombstone` if an attempted change or verification fails.\n",
                 encoding="utf-8",
             )
 
@@ -699,10 +732,10 @@ class AgentOrchestrator:
             f"You are `{agent_id}`, operating inside `{repo_posix}`.\n"
             f"{role_line}{goal_line}"
             "Follow AGENTS.md strictly: use ONLY `mesi-bus` MCP tools "
-            "(`mesi-bus_list_directory`, `mesi-bus_read_text_file`, `mesi-bus_write_file`, "
-            "`mesi-bus_edit_file`, `mesi-bus_bus_intent`, `mesi-bus_bus_guide`, `mesi-bus_bus_tombstone`). "
+            "(`mesi-bus_bus_context`, `mesi-bus_bus_partition`, `mesi-bus_list_directory`, `mesi-bus_read_text_file`, `mesi-bus_write_file`, "
+            "`mesi-bus_edit_file`, `mesi-bus_bus_intent`, `mesi-bus_bus_guide`, `mesi-bus_bus_handoff`, `mesi-bus_bus_tombstone`). "
             "Never use built-in read/write/edit/bash tools on project files.\n"
-            "1. Start by calling `mesi-bus_list_directory` on `{repo_posix}` (never descend into node_modules/.next/.git).\n"
+            "1. Start by calling `mesi-bus_bus_context` (instead of bulk reading files) + `mesi-bus_list_directory` on `{repo_posix}` (never descend into node_modules/.next/.git).\n"
             "2. Check [COLD_START_REGISTER_DUMP] and [BUS_DELTA] to see what peers already claimed, then announce your exact ownership scope via `mesi-bus_bus_guide`.\n"
             "3. Claim `mesi-bus_bus_intent` BEFORE creating or modifying any file.\n"
             "4. Broadcast handoffs, interface contracts, and completion summary (including `fact_key`/`fact_val`) via `mesi-bus_bus_guide`."
@@ -711,15 +744,18 @@ class AgentOrchestrator:
     # ------------------------------------------------------------------
     # Fleet Launch / Stop / Rate-Limited Monitor & Recovery
     # ------------------------------------------------------------------
-    @staticmethod
     async def _emit_bus_event(
-        store: Any | None, event_type: str, payload: dict[str, Any]
+        self, store: Any | None, event_type: str, payload: dict[str, Any]
     ) -> None:
         if store is None:
             return
         try:
+            if hasattr(store, "active_stream_key"):
+                stream_key = store.active_stream_key(self)
+            else:
+                stream_key = getattr(store, "stream_key", "stream:bus:events")
             await store.redis.xadd(
-                "stream:bus:events",
+                stream_key,
                 {
                     "type": event_type,
                     "payload": json.dumps(payload, separators=(",", ":")),
@@ -743,7 +779,6 @@ class AgentOrchestrator:
         except asyncio.TimeoutError:
             return False
 
-    @staticmethod
     @staticmethod
     def _default_opencode_db_path() -> Path:
         xdg_data = os.getenv("XDG_DATA_HOME", "").strip()
@@ -903,6 +938,8 @@ class AgentOrchestrator:
                 status_code=400, detail=f"Repository directory does not exist: {repo_dir}"
             )
         self.active_repo_dir = str(resolved).replace("\\", "/")
+        if store is not None and hasattr(store, "ensure_backend"):
+            store.ensure_backend(self)
 
         if not (1 <= count <= 8):
             raise HTTPException(
@@ -1668,15 +1705,26 @@ class AgentOrchestrator:
             await self.governor.release_slot(agent_id, active_provider, had_rate_limit=False)
             return
         finally:
-            self.monitor_tasks.pop(agent_id, None)
+            if self.monitor_tasks.get(agent_id) is asyncio.current_task():
+                self.monitor_tasks.pop(agent_id, None)
 
     async def _release_agent_leases(self, store: Any, agent_id: str) -> None:
         if store is None:
             return
-        keys = await store.redis.keys("mesi:lease:*")
-        for key in keys:
-            if await store.redis.get(key) == agent_id:
-                await store.redis.delete(key)
+        patterns: list[str] = []
+        if hasattr(store, "active_key_prefix"):
+            patterns.append(f"{store.active_key_prefix(self)}:lease:*")
+        elif hasattr(store, "pattern"):
+            patterns.append(store.pattern("lease"))
+        patterns.append("mesi:lease:*")
+        seen_keys: set[str] = set()
+        for pat in dict.fromkeys(patterns):
+            for key in await store.redis.keys(pat):
+                if key in seen_keys:
+                    continue
+                seen_keys.add(key)
+                if await store.redis.get(key) == agent_id:
+                    await store.redis.delete(key)
 
     async def stop_agent(
         self, agent_id: str, store: Any | None = None
@@ -1831,23 +1879,33 @@ class AgentOrchestrator:
         if self._watcher_proc is not None and self._watcher_proc.poll() is None:
             self._kill_process_tree(self._watcher_proc)
             self._watcher_proc = None
+        self._close_log_handle(self._watcher_log_handle)
+        self._watcher_log_handle = None
 
         env = os.environ.copy()
         env.pop("VIRTUAL_ENV", None)
-        proc = subprocess.Popen(
-            [sys.executable, "-m", "mesi_mcp.watcher", str(resolved)],
-            cwd=str(self.repo_root),
-            env=env,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
+        watcher_log = _get_log_dir() / "watcher.log"
+        log_fh = open(watcher_log, "a", encoding="utf-8", errors="replace")
+        try:
+            proc = subprocess.Popen(
+                [sys.executable, "-m", "mesi_mcp.watcher", str(resolved)],
+                cwd=str(self.repo_root),
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=log_fh,
+            )
+        except Exception:
+            self._close_log_handle(log_fh)
+            raise
+        self._watcher_log_handle = log_fh
         self._watcher_proc = proc
         self.watcher_info = {
             "status": "running",
             "pid": proc.pid,
             "repo_dir": str(resolved).replace("\\", "/"),
             "managed": True,
+            "log_file": str(watcher_log),
         }
         return dict(self.watcher_info)
 
@@ -1861,21 +1919,46 @@ class AgentOrchestrator:
         clear_roster: bool = False,
     ) -> dict[str, Any]:
         if store is not None:
-            patterns = [
-                "mesi:cursor:*",
-                "mesi:readers:*",
-                "mesi:lease:*",
-                "mesi:invalid:*",
-            ]
+            if hasattr(store, "active_key_prefix"):
+                pfx = store.active_key_prefix(self)
+                patterns = [
+                    f"{pfx}:cursor:*",
+                    f"{pfx}:readers:*",
+                    f"{pfx}:lease:*",
+                    f"{pfx}:invalid:*",
+                    f"{pfx}:pause:*",
+                ]
+                skeys = [store.active_stream_key(self), "stream:bus:events"]
+            else:
+                patterns = [
+                    store.pattern("cursor"),
+                    store.pattern("readers"),
+                    store.pattern("lease"),
+                    store.pattern("invalid"),
+                    store.pattern("pause"),
+                ]
+                skeys = [store.stream_key, "stream:bus:events"]
+            patterns.extend(
+                ["mesi:cursor:*", "mesi:readers:*", "mesi:lease:*", "mesi:invalid:*", "mesi:pause:*"]
+            )
             if not keep_symbols:
+                if hasattr(store, "active_key_prefix"):
+                    patterns.append(f"{store.active_key_prefix(self)}:sym:*")
+                else:
+                    patterns.append(store.pattern("sym"))
                 patterns.append("mesi:sym:*")
             for pat in patterns:
                 keys = await store.redis.keys(pat)
                 if keys:
                     await store.redis.delete(*keys)
-            await store.redis.delete("stream:bus:events")
+            await store.redis.delete(*set(skeys))
 
-            db_path = Path(store.sqlite_path)
+            sql_target = (
+                store.active_sqlite_path(orchestrator=self)
+                if hasattr(store, "active_sqlite_path")
+                else store.sqlite_path
+            )
+            db_path = Path(sql_target)
             if db_path.exists():
                 conn = sqlite3.connect(str(db_path), timeout=3.0)
                 try:
@@ -1886,10 +1969,13 @@ class AgentOrchestrator:
                             "SELECT name FROM sqlite_master WHERE type='table'"
                         ).fetchall()
                     }
-                    if "wal_facts" in tables:
-                        conn.execute("DELETE FROM wal_facts")
-                    if "tombstones" in tables:
-                        conn.execute("DELETE FROM tombstones")
+                    for tbl in ("wal_facts", "tombstones", "tombstones_fts", "execution_capsules", "telemetry_counters"):
+                        if tbl in tables:
+                            conn.execute(f"DELETE FROM {tbl}")
+                    if not keep_symbols:
+                        for tbl in ("graph_nodes", "graph_nodes_fts", "graph_edges", "graph_file_meta"):
+                            if tbl in tables:
+                                conn.execute(f"DELETE FROM {tbl}")
                     conn.commit()
                 finally:
                     conn.close()
@@ -1926,3 +2012,5 @@ class AgentOrchestrator:
         if self._watcher_proc is not None and self._watcher_proc.poll() is None:
             self._kill_process_tree(self._watcher_proc)
             self._watcher_proc = None
+        self._close_log_handle(self._watcher_log_handle)
+        self._watcher_log_handle = None

@@ -93,7 +93,12 @@ def main() -> None:
                 or ""
             )
             content = arguments.get("content", "")
-            if name == "read_file":
+            if arguments.get("simulate_error"):
+                result = {
+                    "content": [{"type": "text", "text": str(arguments["simulate_error"])}],
+                    "isError": True,
+                }
+            elif name == "read_file":
                 result = {
                     "content": [
                         {

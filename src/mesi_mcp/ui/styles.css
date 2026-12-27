@@ -146,6 +146,40 @@ html, body {
 .metric-label { color: var(--muted); font-size: 10px; letter-spacing: 0.06em; }
 .metric-value { font-weight: 700; }
 .accent-cyan { color: var(--accent); }
+.accent-amber { color: var(--amber); }
+.accent-rose { color: var(--rose); }
+.accent-green { color: var(--green); }
+
+.human-guide-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--border);
+  background: rgba(15, 23, 42, 0.7);
+}
+.guide-row-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.guide-label {
+  font-size: 10px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--green);
+}
+.guide-row-wal {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 5px;
+}
+.agent-card.paused {
+  border-left-color: var(--rose);
+  box-shadow: 0 0 0 1px rgba(244, 63, 94, 0.25);
+}
 
 #events-sparkline {
   background: var(--input-bg);

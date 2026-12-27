@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+from contextlib import asynccontextmanager
 import json
 import os
 import sqlite3
@@ -18,7 +19,14 @@ import redis.asyncio as redis
 from starlette.middleware.base import BaseHTTPMiddleware
 import uvicorn
 
-from mesi_mcp.orchestrator import AgentOrchestrator
+from mesi_mcp.graph import CodePropertyGraph
+from mesi_mcp.orchestrator import AGENT_ID_RE, AgentOrchestrator
+from mesi_mcp.store import (
+    BusStore,
+    EmbeddedSqliteBusBackend,
+    compute_repo_hash,
+    resolve_state_db_path,
+)
 
 # ---------------------------------------------------------------------------
 # Configuration
@@ -26,7 +34,7 @@ from mesi_mcp.orchestrator import AgentOrchestrator
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 UI_DIR = Path(__file__).resolve().parent / "ui"
-MESI_SQLITE_PATH = os.getenv("MESI_SQLITE_PATH", str(REPO_ROOT / ".mesi_wal.db"))
+MESI_SQLITE_PATH = os.getenv("MESI_SQLITE_PATH", str(REPO_ROOT / ".mesi" / "state.db"))
 REDIS_URL = os.getenv("MESI_REDIS_URL", "redis://127.0.0.1:6379")
 
 
@@ -50,7 +58,7 @@ class CacheControlMiddleware(BaseHTTPMiddleware):
 
 
 class TelemetryStore:
-    """Read-safe Redis Hot Plane + SQLite Cold Plane inspector for Mission Control."""
+    """Read-safe Redis/Embedded Hot Plane + SQLite Cold Plane inspector for Mission Control."""
 
     def __init__(
         self,
@@ -60,52 +68,154 @@ class TelemetryStore:
         self.redis_url = redis_url
         self.sqlite_path = sqlite_path
         self._sqlite_overridden = bool(os.getenv("MESI_SQLITE_PATH"))
-        self._redis: redis.Redis | None = None
+        self._redis: Any | None = None
+        self._using_embedded = False
+        self._embedded_backends: dict[str, EmbeddedSqliteBusBackend] = {}
+        self._active_embedded_db: str = ""
+        self._symbols_cache_key: tuple[Any, ...] | None = None
+        self._symbols_cache: list[dict[str, Any]] = []
 
-    def active_sqlite_path(self, orchestrator: Any | None = None) -> str:
-        """Follow user-selected workspace WAL when MESI_SQLITE_PATH env is not pinned."""
-        if not self._sqlite_overridden and orchestrator is not None:
+    def active_repo_dir(self, orchestrator: Any | None = None) -> str:
+        if orchestrator is not None:
             active_repo = (
                 getattr(orchestrator, "active_repo_dir", "")
                 or (orchestrator.get_watcher_info().get("repo_dir") or "")
             )
             if active_repo:
-                repo_db = Path(active_repo) / ".mesi_wal.db"
-                if repo_db.exists():
-                    return str(repo_db)
+                return str(active_repo)
+        return os.getenv("MESI_DEFAULT_REPO", "").strip()
+
+    def active_repo_hash(self, orchestrator: Any | None = None) -> str:
+        repo_dir = self.active_repo_dir(orchestrator)
+        return compute_repo_hash(repo_dir) if repo_dir else ""
+
+    def active_stream_key(self, orchestrator: Any | None = None) -> str:
+        rh = self.active_repo_hash(orchestrator)
+        return f"stream:bus:events:{rh}" if rh else "stream:bus:events"
+
+    def active_key_prefix(self, orchestrator: Any | None = None) -> str:
+        rh = self.active_repo_hash(orchestrator)
+        return f"mesi:{rh}" if rh else "mesi"
+
+    def pattern(self, category: str, orchestrator: Any | None = None) -> str:
+        return f"{self.active_key_prefix(orchestrator)}:{category}:*"
+
+    @property
+    def stream_key(self) -> str:
+        return self.active_stream_key()
+
+    def active_sqlite_path(self, orchestrator: Any | None = None) -> str:
+        """Follow user-selected workspace WAL when MESI_SQLITE_PATH env is not pinned."""
+        if not self._sqlite_overridden:
+            active_repo = self.active_repo_dir(orchestrator)
+            if active_repo:
+                base = Path(active_repo)
+                v2_db = base / ".mesi" / "state.db"
+                legacy_db = base / ".mesi_wal.db"
+                if v2_db.exists():
+                    return str(v2_db)
+                if legacy_db.exists():
+                    return str(legacy_db)
+                return str(v2_db)
         return self.sqlite_path
 
+    def _get_embedded_backend(self, db_path: str) -> EmbeddedSqliteBusBackend:
+        resolved_key = str(Path(resolve_state_db_path(sqlite_path=db_path)).resolve())
+        backend = self._embedded_backends.get(resolved_key)
+        if backend is None:
+            backend = EmbeddedSqliteBusBackend(resolved_key)
+            self._embedded_backends[resolved_key] = backend
+        return backend
+
+    def ensure_backend(self, orchestrator: Any | None = None) -> Any:
+        """Keep embedded SQLite hot-plane aligned with the active workspace DB."""
+        if not self._using_embedded:
+            return self._redis
+        target_db = resolve_state_db_path(
+            sqlite_path=self.active_sqlite_path(orchestrator=orchestrator)
+        )
+        norm_key = str(Path(target_db).resolve())
+        if norm_key != self._active_embedded_db or self._redis is None:
+            self._redis = self._get_embedded_backend(norm_key)
+            self._active_embedded_db = norm_key
+        return self._redis
+
     async def connect(self) -> None:
-        self._redis = redis.from_url(
+        hint = (self.redis_url or "").strip().lower()
+        if hint in ("none", "memory", "sqlite", "embedded", ""):
+            self._using_embedded = True
+            self.ensure_backend()
+            return
+        client = redis.from_url(
             self.redis_url,
             decode_responses=True,
             protocol=2,
         )
-        await self._redis.ping()
+        try:
+            await client.ping()
+            self._redis = client
+            self._using_embedded = False
+        except Exception:
+            try:
+                await client.aclose()
+            except Exception:
+                pass
+            self._using_embedded = True
+            self.ensure_backend()
 
     async def close(self) -> None:
+        closed_ids: set[int] = set()
         if self._redis is not None:
-            await self._redis.close()
+            closed_ids.add(id(self._redis))
+            close_fn = getattr(self._redis, "aclose", None) or self._redis.close
+            await close_fn()
+            self._redis = None
+        for backend in self._embedded_backends.values():
+            if id(backend) not in closed_ids:
+                closed_ids.add(id(backend))
+                await backend.close()
+        self._embedded_backends.clear()
+        self._active_embedded_db = ""
 
     @property
-    def redis(self) -> redis.Redis:
+    def redis(self) -> Any:
         if self._redis is None:
             raise RuntimeError("TelemetryStore not connected")
         return self._redis
 
     def _read_sqlite(
         self, sqlite_path_override: str | None = None
-    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-        """Safely read wal_facts and tombstones from SQLite WAL without crashing if absent."""
+    ) -> tuple[
+        list[dict[str, Any]],
+        list[dict[str, Any]],
+        dict[str, int],
+        dict[str, int],
+        list[dict[str, Any]],
+    ]:
+        """Safely read wal_facts, tombstones, counters, graph stats, and capsules from SQLite WAL."""
         db_path = Path(sqlite_path_override or self.sqlite_path)
+        empty_counters: dict[str, int] = {
+            "conflicts_preempted": 0,
+            "lease_conflicts_blocked": 0,
+            "blast_invalidations": 0,
+            "tokens_saved_est": 0,
+            "tokens_raw_est": 0,
+            "context_queries": 0,
+        }
+        empty_graph = {"nodes": 0, "edges": 0}
         if not db_path.exists():
-            return [], []
+            return [], [], empty_counters, empty_graph, []
         conn: sqlite3.Connection | None = None
         try:
-            conn = sqlite3.connect(str(db_path), timeout=2.0)
+            conn = sqlite3.connect(str(db_path), timeout=5.0)
             conn.execute("PRAGMA journal_mode=WAL")
-            facts_rows = []
-            tomb_rows = []
+            conn.execute("PRAGMA busy_timeout=5000")
+            facts_rows: list[dict[str, Any]] = []
+            tomb_rows: list[dict[str, Any]] = []
+            capsule_rows: list[dict[str, Any]] = []
+            counters = dict(empty_counters)
+            graph_stats = dict(empty_graph)
+
             tables = {
                 row[0]
                 for row in conn.execute(
@@ -113,58 +223,140 @@ class TelemetryStore:
                 ).fetchall()
             }
             if "wal_facts" in tables:
-                facts_rows = [
-                    {"k": r[0], "v": r[1], "author": r[2], "ts": r[3]}
-                    for r in conn.execute(
-                        "SELECT k, v, author, ts FROM wal_facts ORDER BY ts DESC LIMIT 30"
-                    ).fetchall()
-                ]
+                cols = {r[1] for r in conn.execute("PRAGMA table_info(wal_facts)").fetchall()}
+                if "scope_glob" in cols:
+                    facts_rows = [
+                        {"k": r[0], "v": r[1], "author": r[2], "scope_glob": r[3], "ts": r[4]}
+                        for r in conn.execute(
+                            "SELECT k, v, author, COALESCE(scope_glob, '*'), ts FROM wal_facts ORDER BY ts DESC LIMIT 30"
+                        ).fetchall()
+                    ]
+                else:
+                    facts_rows = [
+                        {"k": r[0], "v": r[1], "author": r[2], "scope_glob": "*", "ts": r[3]}
+                        for r in conn.execute(
+                            "SELECT k, v, author, ts FROM wal_facts ORDER BY ts DESC LIMIT 30"
+                        ).fetchall()
+                    ]
             if "tombstones" in tables:
-                tomb_rows = [
-                    {"id": r[0], "summary": r[1], "error_sig": r[2], "ts": r[3]}
-                    for r in conn.execute(
-                        "SELECT id, summary, error_sig, ts FROM tombstones ORDER BY id DESC LIMIT 20"
-                    ).fetchall()
-                ]
-            return facts_rows, tomb_rows
+                t_cols = {r[1] for r in conn.execute("PRAGMA table_info(tombstones)").fetchall()}
+                if "rel_path" in t_cols:
+                    tomb_rows = [
+                        {"id": r[0], "summary": r[1], "error_sig": r[2], "rel_path": r[3], "ts": r[4]}
+                        for r in conn.execute(
+                            "SELECT id, summary, error_sig, COALESCE(rel_path, ''), ts FROM tombstones ORDER BY id DESC LIMIT 20"
+                        ).fetchall()
+                    ]
+                else:
+                    tomb_rows = [
+                        {"id": r[0], "summary": r[1], "error_sig": r[2], "rel_path": "", "ts": r[3]}
+                        for r in conn.execute(
+                            "SELECT id, summary, error_sig, ts FROM tombstones ORDER BY id DESC LIMIT 20"
+                        ).fetchall()
+                    ]
+            if "telemetry_counters" in tables:
+                for ck, cv in conn.execute("SELECT k, val FROM telemetry_counters").fetchall():
+                    counters[ck] = int(cv)
+            if "graph_nodes" in tables and "graph_edges" in tables:
+                nc = conn.execute("SELECT COUNT(*) FROM graph_nodes").fetchone()
+                ec = conn.execute("SELECT COUNT(*) FROM graph_edges").fetchone()
+                graph_stats = {"nodes": int(nc[0]) if nc else 0, "edges": int(ec[0]) if ec else 0}
+            if "execution_capsules" in tables:
+                for r in conn.execute(
+                    "SELECT capsule_id, from_agent, target_agent, summary, next_step, ts "
+                    "FROM execution_capsules ORDER BY id DESC LIMIT 8"
+                ).fetchall():
+                    capsule_rows.append(
+                        {
+                            "capsule_id": r[0],
+                            "from_agent": r[1],
+                            "target_agent": r[2],
+                            "summary": r[3],
+                            "next_step": r[4],
+                            "ts": r[5],
+                        }
+                    )
+            return facts_rows, tomb_rows, counters, graph_stats, capsule_rows
         except sqlite3.Error:
-            return [], []
+            return [], [], empty_counters, empty_graph, []
         finally:
             if conn is not None:
                 conn.close()
 
-    def _write_sqlite_fact(self, key: str, value: str, author: str) -> None:
-        conn = sqlite3.connect(self.sqlite_path, timeout=2.0)
+    def _ensure_sqlite_conn(self, sqlite_path_override: str | None = None) -> sqlite3.Connection:
+        target = Path(sqlite_path_override or self.sqlite_path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(str(target), timeout=5.0)
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA busy_timeout=5000")
+        BusStore._init_cold_schema(conn)
+        return conn
+
+    def _write_sqlite_fact(
+        self,
+        key: str,
+        value: str,
+        author: str,
+        scope_glob: str = "*",
+        sqlite_path_override: str | None = None,
+    ) -> None:
+        conn = self._ensure_sqlite_conn(sqlite_path_override)
         try:
-            conn.execute("PRAGMA journal_mode=WAL")
             conn.execute(
-                "CREATE TABLE IF NOT EXISTS wal_facts (k TEXT PRIMARY KEY, v TEXT NOT NULL, author TEXT, ts REAL)"
-            )
-            conn.execute(
-                "INSERT OR REPLACE INTO wal_facts (k, v, author, ts) VALUES (?, ?, ?, ?)",
-                (key, value, author, time.time()),
+                "INSERT OR REPLACE INTO wal_facts (k, v, author, scope_glob, ts) VALUES (?, ?, ?, ?, ?)",
+                (key, value, author, scope_glob or "*", time.time()),
             )
             conn.commit()
         finally:
             conn.close()
 
-    def _write_sqlite_tombstone(self, summary: str, error_sig: str) -> None:
-        conn = sqlite3.connect(self.sqlite_path, timeout=2.0)
+    def _write_sqlite_tombstone(
+        self,
+        summary: str,
+        error_sig: str,
+        rel_path: str = "",
+        sqlite_path_override: str | None = None,
+    ) -> None:
+        conn = self._ensure_sqlite_conn(sqlite_path_override)
         try:
-            conn.execute("PRAGMA journal_mode=WAL")
-            conn.execute(
-                "CREATE TABLE IF NOT EXISTS tombstones (id INTEGER PRIMARY KEY AUTOINCREMENT, summary TEXT, error_sig TEXT, ts REAL)"
+            cur = conn.execute(
+                "INSERT INTO tombstones (summary, error_sig, rel_path, ts) VALUES (?, ?, ?, ?)",
+                (summary, error_sig, rel_path, time.time()),
             )
+            tid = int(cur.lastrowid or 0)
+            try:
+                conn.execute(
+                    "INSERT INTO tombstones_fts (tombstone_id, summary, error_sig, rel_path) VALUES (?, ?, ?, ?)",
+                    (tid, summary, error_sig, rel_path),
+                )
+            except sqlite3.Error:
+                pass
+            conn.commit()
+        finally:
+            conn.close()
+
+    def _incr_sqlite_counter(
+        self, name: str, delta: int = 1, sqlite_path_override: str | None = None
+    ) -> None:
+        conn = self._ensure_sqlite_conn(sqlite_path_override)
+        try:
             conn.execute(
-                "INSERT INTO tombstones (summary, error_sig, ts) VALUES (?, ?, ?)",
-                (summary, error_sig, time.time()),
+                """
+                INSERT INTO telemetry_counters (k, val) VALUES (?, ?)
+                ON CONFLICT(k) DO UPDATE SET val = val + excluded.val
+                """,
+                (name, int(delta)),
             )
             conn.commit()
         finally:
             conn.close()
 
-    async def get_last_events(self, limit: int = 120) -> list[dict[str, Any]]:
-        rev = await self.redis.xrevrange("stream:bus:events", "+", "-", count=limit)
+    async def get_last_events(
+        self,
+        limit: int = 120,
+        stream_key: str = "stream:bus:events",
+    ) -> list[dict[str, Any]]:
+        rev = await self.redis.xrevrange(stream_key, "+", "-", count=limit)
         events: list[dict[str, Any]] = []
         for entry_id, fields in rev:
             payload_raw = fields.get("payload", "{}")
@@ -182,15 +374,37 @@ class TelemetryStore:
         events.reverse()
         return events
 
+    async def _collect_keys(
+        self, category: str, prefix: str
+    ) -> list[tuple[str, str]]:
+        """Collect `(full_redis_key, remainder_after_category)` matching active prefix (+ legacy fallback)."""
+        prefixes = [prefix]
+        if prefix != "mesi":
+            prefixes.append("mesi")
+        out: list[tuple[str, str]] = []
+        seen: set[str] = set()
+        for pfx in prefixes:
+            pat = f"{pfx}:{category}:*"
+            cat_head = f"{pfx}:{category}:"
+            for k in sorted(await self.redis.keys(pat)):
+                if k in seen:
+                    continue
+                seen.add(k)
+                out.append((k, k[len(cat_head) :]))
+        return out
+
     async def build_snapshot(
         self, orchestrator: AgentOrchestrator | None = None
     ) -> dict[str, Any]:
-        """Collect complete live Redis + SQLite + Fleet runtime snapshot."""
+        """Collect complete live Redis/Embedded + SQLite + CPG + Fleet runtime snapshot."""
+        self.ensure_backend(orchestrator)
+        prefix = self.active_key_prefix(orchestrator)
+        stream_key = self.active_stream_key(orchestrator)
+        active_db = self.active_sqlite_path(orchestrator=orchestrator)
+
         # 1. Leases
-        lease_keys = sorted(await self.redis.keys("mesi:lease:*"))
         leases: list[dict[str, Any]] = []
-        for lkey in lease_keys:
-            rest = lkey[len("mesi:lease:") :]
+        for lkey, rest in await self._collect_keys("lease", prefix):
             if ":" in rest:
                 rel_path, symbol = rest.rsplit(":", 1)
             else:
@@ -209,74 +423,95 @@ class TelemetryStore:
                 )
 
         # 2. Readers
-        reader_keys = sorted(await self.redis.keys("mesi:readers:*"))
         readers: dict[str, list[str]] = {}
-        for rkey in reader_keys:
-            rel_path = rkey[len("mesi:readers:") :]
+        for rkey, rel_path in await self._collect_keys("readers", prefix):
             members = sorted(await self.redis.smembers(rkey))
             if members:
                 readers[rel_path] = members
 
         # 3. Invalidations
-        invalid_keys = sorted(await self.redis.keys("mesi:invalid:*"))
         invalidations: dict[str, dict[str, str]] = {}
-        for ikey in invalid_keys:
-            agent_id = ikey[len("mesi:invalid:") :]
+        for ikey, agent_id in await self._collect_keys("invalid", prefix):
             entries = await self.redis.hgetall(ikey)
             if entries:
-                invalidations[agent_id] = entries
+                invalidations.setdefault(agent_id, {}).update(entries)
 
-        # 4. Symbols
-        sym_keys = sorted(await self.redis.keys("mesi:sym:*"))
-        symbol_count = len(sym_keys)
-        symbols: list[dict[str, Any]] = []
+        # 4. Paused Breakpoint Agents
+        paused_set: set[str] = set()
+        for pkey, agent_id in await self._collect_keys("pause", prefix):
+            if await self.redis.get(pkey) == "1":
+                paused_set.add(agent_id)
+
+        # 5. Events (active workspace stream + legacy stream if different & active stream empty)
+        events = await self.get_last_events(limit=120, stream_key=stream_key)
+        if not events and stream_key != "stream:bus:events":
+            events = await self.get_last_events(limit=120, stream_key="stream:bus:events")
+
+        # 6. Symbols (cached across diffs unless symbol count, active files, or AST events change)
+        sym_entries = await self._collect_keys("sym", prefix)
+        symbol_count = len(sym_entries)
         active_files = set(readers.keys()) | {l["file"] for l in leases}
         for agent_invs in invalidations.values():
             for field in agent_invs:
                 active_files.add(field.rsplit(":", 1)[0])
 
-        for skey in sym_keys:
-            rest = skey[len("mesi:sym:") :]
-            if ":" in rest:
-                rel_path, symbol = rest.rsplit(":", 1)
-            else:
-                rel_path, symbol = rest, ""
-            if len(symbols) < 100 or rel_path in active_files:
-                data = await self.redis.hgetall(skey)
-                try:
-                    updated_at = float(data.get("updated_at") or 0.0)
-                except ValueError:
-                    updated_at = 0.0
-                symbols.append(
-                    {
-                        "file": rel_path,
-                        "symbol": symbol,
-                        "sig_hash": data.get("sig_hash", ""),
-                        "signature": data.get("signature", ""),
-                        "updated_at": updated_at,
-                    }
-                )
-        symbols.sort(
-            key=lambda s: (s["file"] in active_files, s["updated_at"]),
-            reverse=True,
+        last_ast_id = next(
+            (ev["id"] for ev in reversed(events) if ev.get("type") == "AST_SIG_CHANGED"),
+            "",
         )
-        symbols = symbols[:100]
+        sym_cache_key = (
+            prefix,
+            symbol_count,
+            last_ast_id,
+            tuple(sorted(active_files)),
+        )
+        if self._symbols_cache_key == sym_cache_key:
+            symbols = list(self._symbols_cache)
+        else:
+            symbols = []
+            for skey, rest in sym_entries:
+                if ":" in rest:
+                    rel_path, symbol = rest.rsplit(":", 1)
+                else:
+                    rel_path, symbol = rest, ""
+                if len(symbols) < 100 or rel_path in active_files:
+                    data = await self.redis.hgetall(skey)
+                    try:
+                        updated_at = float(data.get("updated_at") or 0.0)
+                    except ValueError:
+                        updated_at = 0.0
+                    symbols.append(
+                        {
+                            "file": rel_path,
+                            "symbol": symbol,
+                            "sig_hash": data.get("sig_hash", ""),
+                            "signature": data.get("signature", ""),
+                            "updated_at": updated_at,
+                        }
+                    )
+            symbols.sort(
+                key=lambda s: (s["file"] in active_files, s["updated_at"]),
+                reverse=True,
+            )
+            symbols = symbols[:100]
+            self._symbols_cache_key = sym_cache_key
+            self._symbols_cache = list(symbols)
 
-        # 5. Events
-        events = await self.get_last_events(limit=120)
-
-        # 6. Cursors & Agent Discovery
-        cursor_keys = sorted(await self.redis.keys("mesi:cursor:*"))
+        # 7. Cursors & Agent Discovery
         cursors: dict[str, str] = {}
-        for ckey in cursor_keys:
-            agent_id = ckey[len("mesi:cursor:") :]
+        for ckey, agent_id in await self._collect_keys("cursor", prefix):
             cursors[agent_id] = (await self.redis.get(ckey)) or "0-0"
 
         managed_agents = orchestrator.list_agents() if orchestrator else []
         managed_map = {a["id"]: a for a in managed_agents}
+        for ma in managed_agents:
+            ma["paused"] = ma["id"] in paused_set
 
         agent_ids: set[str] = (
-            set(cursors.keys()) | set(invalidations.keys()) | set(managed_map.keys())
+            set(cursors.keys())
+            | set(invalidations.keys())
+            | set(managed_map.keys())
+            | set(paused_set)
         )
         for l in leases:
             if l["holder"]:
@@ -285,7 +520,7 @@ class TelemetryStore:
             agent_ids.update(members)
         for ev in events:
             aid = ev.get("payload", {}).get("agent_id")
-            if isinstance(aid, str) and aid and aid != "watcher":
+            if isinstance(aid, str) and aid and aid not in ("watcher", "human-operator"):
                 agent_ids.add(aid)
 
         agents: list[dict[str, Any]] = []
@@ -293,7 +528,9 @@ class TelemetryStore:
             held_leases = [l for l in leases if l["holder"] == aid]
             read_files = [fp for fp, members in readers.items() if aid in members]
             inv_fields = invalidations.get(aid, {})
-            if inv_fields:
+            if aid in paused_set:
+                state = "paused"
+            elif inv_fields:
                 state = "invalid"
             elif held_leases:
                 state = "exclusive"
@@ -308,6 +545,7 @@ class TelemetryStore:
                     "cursor": cursors.get(aid, "0-0"),
                     "last_seen": time.time(),
                     "state": state,
+                    "paused": aid in paused_set,
                     "leases": len(held_leases),
                     "readers": len(read_files),
                     "invalidations": len(inv_fields),
@@ -324,9 +562,10 @@ class TelemetryStore:
                 }
             )
 
-        wal_facts, tombstones = self._read_sqlite(
-            self.active_sqlite_path(orchestrator=orchestrator)
+        wal_facts, tombstones, counters, graph_stats, capsules = await asyncio.to_thread(
+            self._read_sqlite, active_db
         )
+        symbol_count = max(symbol_count, int(graph_stats.get("nodes") or 0))
         watcher_info = (
             orchestrator.get_watcher_info()
             if orchestrator
@@ -340,10 +579,18 @@ class TelemetryStore:
 
         return {
             "ts": time.time(),
+            "repo_hash": self.active_repo_hash(orchestrator),
             "agents": agents,
             "managed_agents": managed_agents,
+            "paused_agents": sorted(paused_set),
             "watcher": watcher_info,
             "rate_limits": rate_limits,
+            "telemetry": {
+                **counters,
+                "graph_nodes": graph_stats["nodes"],
+                "graph_edges": graph_stats["edges"],
+                "paused_agents": sorted(paused_set),
+            },
             "leases": leases,
             "readers": readers,
             "invalidations": invalidations,
@@ -352,6 +599,7 @@ class TelemetryStore:
             "events": events,
             "wal_facts": wal_facts,
             "tombstones": tombstones,
+            "capsules": capsules,
         }
 
 
@@ -377,6 +625,8 @@ def _state_signature(snapshot: dict[str, Any]) -> str:
         ],
         "watcher": snapshot.get("watcher", {}),
         "rate_limits": providers_stable,
+        "telemetry": snapshot.get("telemetry", {}),
+        "paused_agents": snapshot.get("paused_agents", []),
         "leases": [
             {k: v for k, v in l.items() if k != "pttl_ms"}
             for l in snapshot.get("leases", [])
@@ -409,20 +659,54 @@ async def _parse_json_body(request: Request) -> dict[str, Any]:
 
 
 def create_app() -> FastAPI:
-    app = FastAPI(title="MESI-Bus Swarm Command Center")
     orchestrator = AgentOrchestrator(repo_root=REPO_ROOT)
     store = TelemetryStore()
-    app.add_middleware(CacheControlMiddleware)
+    ws_subscribers: set[asyncio.Queue[dict[str, Any]]] = set()
 
-    @app.on_event("startup")
-    async def _startup() -> None:
+    async def _broadcast_state_loop() -> None:
+        last_broadcast_sig: str | None = None
+        while True:
+            await asyncio.sleep(0.5)
+            if not ws_subscribers:
+                last_broadcast_sig = None
+                continue
+            try:
+                current = await store.build_snapshot(orchestrator=orchestrator)
+            except Exception:
+                continue
+            sig = _state_signature(current)
+            if last_broadcast_sig is None or sig != last_broadcast_sig:
+                last_broadcast_sig = sig
+                msg = {"type": "STATE_UPDATE", "data": current}
+                for q in list(ws_subscribers):
+                    if q.full():
+                        try:
+                            q.get_nowait()
+                        except asyncio.QueueEmpty:
+                            pass
+                    try:
+                        q.put_nowait(msg)
+                    except asyncio.QueueFull:
+                        pass
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
         await store.connect()
         asyncio.create_task(asyncio.to_thread(orchestrator._discover_models))
+        broadcaster_task = asyncio.create_task(_broadcast_state_loop())
+        try:
+            yield
+        finally:
+            broadcaster_task.cancel()
+            try:
+                await broadcaster_task
+            except asyncio.CancelledError:
+                pass
+            await orchestrator.shutdown()
+            await store.close()
 
-    @app.on_event("shutdown")
-    async def _shutdown() -> None:
-        await orchestrator.shutdown()
-        await store.close()
+    app = FastAPI(title="MESI-Bus Swarm Command Center", lifespan=lifespan)
+    app.add_middleware(CacheControlMiddleware)
 
     @app.get("/")
     async def index() -> FileResponse:
@@ -449,11 +733,35 @@ def create_app() -> FastAPI:
 
     @app.get("/api/repo/check")
     async def api_repo_check(path: str = "") -> dict[str, Any]:
-        return orchestrator.check_repo(path)
+        check = orchestrator.check_repo(path)
+        if check.get("exists") and check.get("path"):
+            orchestrator.active_repo_dir = check["path"]
+            store.ensure_backend(orchestrator)
+        return check
 
     @app.get("/api/fs/browse")
     async def api_fs_browse(path: str = "") -> dict[str, Any]:
         return orchestrator.browse_directories(path)
+
+    # -- Code Property Graph --
+    @app.get("/api/graph")
+    async def api_graph(repo_dir: str = "", limit: int = 150) -> dict[str, Any]:
+        target_repo = (repo_dir or "").strip() or store.active_repo_dir(orchestrator)
+        db_path = store.active_sqlite_path(orchestrator=orchestrator)
+        if not target_repo and not Path(db_path).exists():
+            return {"nodes": [], "edges": [], "total_nodes": 0, "total_edges": 0}
+
+        def _load_graph() -> dict[str, Any]:
+            repo_path = Path(target_repo).resolve() if target_repo else REPO_ROOT
+            cpg = CodePropertyGraph(repo_path, db_path=db_path)
+            try:
+                if not cpg.nodes and target_repo and repo_path.is_dir():
+                    cpg.build_or_refresh()
+                return cpg.snapshot_subgraph(limit=max(10, min(300, int(limit))))
+            finally:
+                cpg.close()
+
+        return await asyncio.to_thread(_load_graph)
 
     # -- Fleet Control --
     @app.get("/api/agents")
@@ -519,11 +827,112 @@ def create_app() -> FastAPI:
 
     @app.post("/api/agents/stop-all")
     async def api_agents_stop_all() -> dict[str, Any]:
+        store.ensure_backend(orchestrator)
         return await orchestrator.stop_all(store=store)
 
     @app.post("/api/agents/{agent_id}/stop")
     async def api_agent_stop(agent_id: str) -> dict[str, Any]:
+        store.ensure_backend(orchestrator)
         return await orchestrator.stop_agent(agent_id, store=store)
+
+    @app.post("/api/agents/{agent_id}/pause")
+    async def api_agent_pause(agent_id: str) -> dict[str, Any]:
+        if not AGENT_ID_RE.match(agent_id):
+            raise HTTPException(status_code=400, detail=f"Invalid agent id: {agent_id}")
+        store.ensure_backend(orchestrator)
+        prefix = store.active_key_prefix(orchestrator)
+        stream_key = store.active_stream_key(orchestrator)
+        await store.redis.set(f"{prefix}:pause:{agent_id}", "1")
+        if prefix != "mesi":
+            await store.redis.set(f"mesi:pause:{agent_id}", "1")
+        if agent_id in orchestrator.agent_states:
+            orchestrator.agent_states[agent_id]["paused"] = True
+        await store.redis.xadd(
+            stream_key,
+            {
+                "type": "AGENT_PAUSED",
+                "payload": json.dumps(
+                    {"agent_id": agent_id, "operator": "human-operator"},
+                    separators=(",", ":"),
+                ),
+            },
+            maxlen=1000,
+            approximate=True,
+        )
+        return {"agent_id": agent_id, "paused": True}
+
+    @app.post("/api/agents/{agent_id}/resume")
+    async def api_agent_resume(agent_id: str) -> dict[str, Any]:
+        if not AGENT_ID_RE.match(agent_id):
+            raise HTTPException(status_code=400, detail=f"Invalid agent id: {agent_id}")
+        store.ensure_backend(orchestrator)
+        prefix = store.active_key_prefix(orchestrator)
+        stream_key = store.active_stream_key(orchestrator)
+        await store.redis.delete(f"{prefix}:pause:{agent_id}", f"mesi:pause:{agent_id}")
+        if agent_id in orchestrator.agent_states:
+            orchestrator.agent_states[agent_id]["paused"] = False
+        await store.redis.xadd(
+            stream_key,
+            {
+                "type": "AGENT_RESUMED",
+                "payload": json.dumps(
+                    {"agent_id": agent_id, "operator": "human-operator"},
+                    separators=(",", ":"),
+                ),
+            },
+            maxlen=1000,
+            approximate=True,
+        )
+        return {"agent_id": agent_id, "paused": False}
+
+    @app.post("/api/guide")
+    async def api_guide(request: Request) -> dict[str, Any]:
+        body = await _parse_json_body(request)
+        msg = str(body.get("msg") or "").strip()
+        if not msg:
+            raise HTTPException(status_code=400, detail="msg is required")
+        target_raw = str(body.get("target") or "").strip()
+        target = None if target_raw in ("", "ALL") else target_raw
+        fact_key = str(body.get("fact_key") or "").strip() or None
+        fact_val = str(body.get("fact_val") or "").strip() or None
+        scope_glob = str(body.get("scope_glob") or "*").strip() or "*"
+
+        store.ensure_backend(orchestrator)
+        active_db = store.active_sqlite_path(orchestrator=orchestrator)
+        if fact_key and fact_val is not None:
+            store._write_sqlite_fact(
+                fact_key,
+                fact_val,
+                "human-operator",
+                scope_glob=scope_glob,
+                sqlite_path_override=active_db,
+            )
+
+        payload: dict[str, Any] = {
+            "msg": msg,
+            "target": target,
+            "agent_id": "human-operator",
+        }
+        if fact_key:
+            payload["fact_key"] = fact_key
+            payload["fact_val"] = fact_val or ""
+            payload["scope_glob"] = scope_glob
+
+        stream_key = store.active_stream_key(orchestrator)
+        entry_id = await store.redis.xadd(
+            stream_key,
+            {"type": "GUIDANCE", "payload": json.dumps(payload, separators=(",", ":"))},
+            maxlen=1000,
+            approximate=True,
+        )
+        if stream_key != "stream:bus:events":
+            await store.redis.xadd(
+                "stream:bus:events",
+                {"type": "GUIDANCE", "payload": json.dumps(payload, separators=(",", ":"))},
+                maxlen=1000,
+                approximate=True,
+            )
+        return {"status": "published", "id": entry_id, "stream": stream_key}
 
     @app.get("/api/agents/{agent_id}/logs")
     async def api_agent_logs(agent_id: str, tail: int = 300) -> dict[str, Any]:
@@ -555,6 +964,7 @@ def create_app() -> FastAPI:
     @app.post("/api/bus/reset")
     async def api_bus_reset(request: Request) -> dict[str, Any]:
         body = await _parse_json_body(request)
+        store.ensure_backend(orchestrator)
         return await orchestrator.reset_bus(
             store=store,
             keep_symbols=bool(body.get("keep_symbols", True)),
@@ -570,24 +980,31 @@ def create_app() -> FastAPI:
     async def ws_live(websocket: WebSocket) -> None:
         await websocket.accept()
         send_lock = asyncio.Lock()
+        sub_queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=32)
+        ws_subscribers.add(sub_queue)
 
         snapshot = await store.build_snapshot(orchestrator=orchestrator)
         async with send_lock:
             await websocket.send_json({"type": "SNAPSHOT", "data": snapshot})
 
-        events = snapshot.get("events", [])
-        last_id = events[-1]["id"] if events else "$"
-        last_sig = _state_signature(snapshot)
+        watched_stream = store.active_stream_key(orchestrator)
+        stream_tail = await store.get_last_events(limit=1, stream_key=watched_stream)
+        last_id = stream_tail[-1]["id"] if stream_tail else "$"
 
         async def _send_json(payload: dict[str, Any]) -> None:
             async with send_lock:
                 await websocket.send_json(payload)
 
         async def stream_events() -> None:
-            nonlocal last_id
+            nonlocal last_id, watched_stream
             while True:
+                store.ensure_backend(orchestrator)
+                cur_stream = store.active_stream_key(orchestrator)
+                if cur_stream != watched_stream:
+                    watched_stream = cur_stream
+                    last_id = "0-0"
                 res = await store.redis.xread(
-                    {"stream:bus:events": last_id},
+                    {watched_stream: last_id},
                     count=50,
                     block=250,
                 )
@@ -610,15 +1027,10 @@ def create_app() -> FastAPI:
                             }
                         )
 
-        async def diff_state() -> None:
-            nonlocal last_sig
+        async def forward_broadcasts() -> None:
             while True:
-                await asyncio.sleep(0.3)
-                current = await store.build_snapshot(orchestrator=orchestrator)
-                sig = _state_signature(current)
-                if sig != last_sig:
-                    last_sig = sig
-                    await _send_json({"type": "STATE_UPDATE", "data": current})
+                msg = await sub_queue.get()
+                await _send_json(msg)
 
         async def drain_rx() -> None:
             while True:
@@ -626,7 +1038,7 @@ def create_app() -> FastAPI:
 
         tasks = [
             asyncio.create_task(stream_events()),
-            asyncio.create_task(diff_state()),
+            asyncio.create_task(forward_broadcasts()),
             asyncio.create_task(drain_rx()),
         ]
         try:
@@ -638,22 +1050,40 @@ def create_app() -> FastAPI:
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
+        finally:
+            ws_subscribers.discard(sub_queue)
 
     @app.post("/api/simulate")
     async def api_simulate() -> dict[str, str]:
+        store.ensure_backend(orchestrator)
+        prefix = store.active_key_prefix(orchestrator)
+        stream_key = store.active_stream_key(orchestrator)
+        active_db = store.active_sqlite_path(orchestrator=orchestrator)
+
         async def _demo_sequence() -> None:
             rel_path = "src/demo_billing.py"
+            dep_path = "src/demo_invoice.py"
             symbol = "compute_invoice"
 
-            await store.redis.sadd(f"mesi:readers:{rel_path}", "sim-agent-a", "sim-worker-b")
-            await store.redis.set("mesi:cursor:sim-agent-a", "0-0")
-            await store.redis.set("mesi:cursor:sim-worker-b", "0-0")
+            await store.redis.sadd(f"{prefix}:readers:{rel_path}", "sim-agent-a", "sim-worker-b")
+            await store.redis.sadd(f"{prefix}:readers:{dep_path}", "sim-worker-b")
+            await store.redis.set(f"{prefix}:cursor:sim-agent-a", "0-0")
+            await store.redis.set(f"{prefix}:cursor:sim-worker-b", "0-0")
+
+            store._incr_sqlite_counter("context_queries", 1, sqlite_path_override=active_db)
+            store._incr_sqlite_counter("tokens_saved_est", 1840, sqlite_path_override=active_db)
             await store.redis.xadd(
-                "stream:bus:events",
+                stream_key,
                 {
-                    "type": "READ",
+                    "type": "CONTEXT",
                     "payload": json.dumps(
-                        {"file": rel_path, "symbol": symbol, "agent_id": "sim-worker-b"},
+                        {
+                            "agent_id": "sim-worker-b",
+                            "query": "compute_invoice currency",
+                            "tokens_used": 410,
+                            "tokens_saved_est": 1840,
+                            "files": [rel_path, dep_path],
+                        },
                         separators=(",", ":"),
                     ),
                 },
@@ -663,12 +1093,12 @@ def create_app() -> FastAPI:
 
             await asyncio.sleep(0.8)
             await store.redis.set(
-                f"mesi:lease:{rel_path}:{symbol}",
+                f"{prefix}:lease:{rel_path}:{symbol}",
                 "sim-agent-a",
                 px=30000,
             )
             await store.redis.xadd(
-                "stream:bus:events",
+                stream_key,
                 {
                     "type": "INTENT",
                     "payload": json.dumps(
@@ -685,11 +1115,11 @@ def create_app() -> FastAPI:
                 approximate=True,
             )
 
-            await asyncio.sleep(1.0)
+            await asyncio.sleep(0.9)
             old_sig = "def compute_invoice(amount: float) -> float:"
             new_sig = "def compute_invoice(amount: float, currency: str = 'USD') -> float:"
             await store.redis.hset(
-                f"mesi:sym:{rel_path}:{symbol}",
+                f"{prefix}:sym:{rel_path}:{symbol}",
                 mapping={
                     "sig_hash": "demo7f8e9a1b2c3d",
                     "signature": new_sig,
@@ -697,12 +1127,13 @@ def create_app() -> FastAPI:
                 },
             )
             await store.redis.hset(
-                "mesi:invalid:sim-worker-b",
-                f"{rel_path}:{symbol}",
-                f"{old_sig} -> {new_sig}",
+                f"{prefix}:invalid:sim-worker-b",
+                f"{dep_path}:{symbol}",
+                f"{old_sig} -> {new_sig} (compute_invoice -> affects {dep_path})",
             )
+            store._incr_sqlite_counter("blast_invalidations", 1, sqlite_path_override=active_db)
             await store.redis.xadd(
-                "stream:bus:events",
+                stream_key,
                 {
                     "type": "AST_SIG_CHANGED",
                     "payload": json.dumps(
@@ -712,6 +1143,8 @@ def create_app() -> FastAPI:
                             "old_sig": old_sig,
                             "new_sig": new_sig,
                             "agent_id": "sim-agent-a",
+                            "affected_files": [rel_path, dep_path],
+                            "blast_paths": [f"{rel_path}:{symbol} -> affects {dep_path}"],
                         },
                         separators=(",", ":"),
                     ),
@@ -720,14 +1153,16 @@ def create_app() -> FastAPI:
                 approximate=True,
             )
 
-            await asyncio.sleep(1.0)
+            await asyncio.sleep(0.9)
             store._write_sqlite_fact(
                 "billing/currency_contract",
                 "compute_invoice accepts optional currency='USD'",
                 "sim-agent-a",
+                scope_glob="src/**",
+                sqlite_path_override=active_db,
             )
             await store.redis.xadd(
-                "stream:bus:events",
+                stream_key,
                 {
                     "type": "GUIDANCE",
                     "payload": json.dumps(
@@ -735,6 +1170,7 @@ def create_app() -> FastAPI:
                             "msg": "Updated compute_invoice signature with optional currency='USD'; sim-worker-b please rebase.",
                             "target": "sim-worker-b",
                             "agent_id": "sim-agent-a",
+                            "scope_glob": "src/**",
                         },
                         separators=(",", ":"),
                     ),
@@ -743,19 +1179,23 @@ def create_app() -> FastAPI:
                 approximate=True,
             )
 
-            await asyncio.sleep(1.0)
+            await asyncio.sleep(0.9)
+            store._incr_sqlite_counter("conflicts_preempted", 1, sqlite_path_override=active_db)
             store._write_sqlite_tombstone(
                 "sim-worker-b attempted stale write before rebasing currency param",
                 "SEMANTIC_CONFLICT: src/demo_billing.py:compute_invoice",
+                rel_path=dep_path,
+                sqlite_path_override=active_db,
             )
             await store.redis.xadd(
-                "stream:bus:events",
+                stream_key,
                 {
                     "type": "TOMBSTONE",
                     "payload": json.dumps(
                         {
                             "summary": "sim-worker-b rebased after SEMANTIC_CONFLICT",
                             "error_sig": "SEMANTIC_CONFLICT: src/demo_billing.py:compute_invoice",
+                            "rel_path": dep_path,
                             "agent_id": "sim-worker-b",
                         },
                         separators=(",", ":"),

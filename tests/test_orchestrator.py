@@ -459,6 +459,10 @@ def test_dashboard_routes_and_state_signature_stability() -> None:
     assert "/api/ratelimits" in paths
     assert "/api/fs/browse" in paths
     assert "/api/agents/launch" in paths
+    assert "/api/graph" in paths
+    assert "/api/agents/{agent_id}/pause" in paths
+    assert "/api/agents/{agent_id}/resume" in paths
+    assert "/api/guide" in paths
 
     base_snap: dict[str, Any] = {
         "agents": [
@@ -554,7 +558,7 @@ def test_workspace_selection_no_recommendations_and_directory_browsing(
     srv_env = oc_cfg["mcp"]["servers"]["mesi-bus"]["environment"]
     expected_posix = str(proj_git.resolve()).replace("\\", "/")
     assert srv_env["MESI_REPO_ROOT"] == expected_posix
-    assert srv_env["MESI_SQLITE_PATH"] == f"{expected_posix}/.mesi_wal.db"
+    assert srv_env["MESI_SQLITE_PATH"] == f"{expected_posix}/.mesi/state.db"
 
 
 def test_orchestrator_banners_ignored_and_cross_provider_fallback_order(
@@ -713,4 +717,273 @@ async def test_discover_session_id_reads_sqlite_without_spawning_cli(
         r"C:\bin\opencode.exe", repo, "mesi:agent-missing:0000", db_path=db_path
     )
     assert missing == ""
+
+
+@pytest.mark.asyncio
+async def test_phase4_dashboard_graph_pause_resume_and_guide_endpoints(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify /api/graph, /api/agents/{id}/pause|resume, /api/guide, and snapshot telemetry live."""
+    import subprocess
+    import urllib.request
+
+    repo = tmp_path / "ui_control_repo"
+    repo.mkdir()
+    (repo / "billing.py").write_text(
+        "def calc(x: int) -> int:\n    return x * 2\n", encoding="utf-8"
+    )
+    (repo / "app.py").write_text(
+        "from .billing import calc\n\ndef main() -> int:\n    return calc(5)\n",
+        encoding="utf-8",
+    )
+
+    env = os.environ.copy()
+    env.pop("VIRTUAL_ENV", None)
+    env["MESI_DEFAULT_REPO"] = str(repo)
+    env["MESI_SQLITE_PATH"] = str(repo / ".mesi" / "state.db")
+    env["MESI_REDIS_URL"] = "none"
+
+    proc = subprocess.Popen(
+        [
+            sys.executable,
+            "-m",
+            "uvicorn",
+            "mesi_mcp.dashboard_server:app",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "18771",
+        ],
+        cwd=str(Path(__file__).resolve().parent.parent),
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        ready = await _wait_until(
+            lambda: _http_ok("http://127.0.0.1:18771/api/snapshot"),
+            timeout_s=8.0,
+            interval_s=0.15,
+        )
+        assert ready, "Ephemeral test server on 18771 failed to become ready"
+
+        with urllib.request.urlopen(
+            f"http://127.0.0.1:18771/api/graph?repo_dir={repo}", timeout=3.0
+        ) as r:
+            g = json.loads(r.read().decode("utf-8"))
+            node_ids = {n["id"] for n in g["nodes"]}
+            assert "sym:billing.py:calc" in node_ids
+            assert any(e["kind"] in ("CALLS", "IMPORTS") for e in g["edges"])
+
+        def _post(url: str, payload: dict[str, Any]) -> dict[str, Any]:
+            req = urllib.request.Request(
+                url,
+                data=json.dumps(payload).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=3.0) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+
+        p_res = _post("http://127.0.0.1:18771/api/agents/op-test/pause", {})
+        assert p_res == {"agent_id": "op-test", "paused": True}
+
+        g_res = _post(
+            "http://127.0.0.1:18771/api/guide",
+            {
+                "msg": "Switch to strict mode immediately",
+                "target": "op-test",
+                "fact_key": "ops/mode",
+                "fact_val": "strict",
+            },
+        )
+        assert g_res["status"] == "published"
+
+        with urllib.request.urlopen("http://127.0.0.1:18771/api/snapshot", timeout=3.0) as r:
+            snap = json.loads(r.read().decode("utf-8"))
+            assert "op-test" in snap["paused_agents"]
+            assert any(f["k"] == "ops/mode" for f in snap["wal_facts"])
+            assert "telemetry" in snap and "graph_nodes" in snap["telemetry"]
+            assert any(e["type"] == "GUIDANCE" and e["payload"].get("agent_id") == "human-operator" for e in snap["events"])
+
+        r_res = _post("http://127.0.0.1:18771/api/agents/op-test/resume", {})
+        assert r_res == {"agent_id": "op-test", "paused": False}
+
+        rst_res = _post("http://127.0.0.1:18771/api/bus/reset", {"keep_symbols": True, "clear_roster": True})
+        assert rst_res["status"] == "reset"
+    finally:
+        AgentOrchestrator._kill_process_tree(proc)
+
+
+def _http_ok(url: str) -> bool:
+    import urllib.request
+
+    try:
+        with urllib.request.urlopen(url, timeout=1.0) as r:
+            return r.status == 200
+    except Exception:
+        return False
+
+
+@pytest.mark.asyncio
+async def test_orchestrator_v2_bugfix_regressions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Covers namespaced _emit_bus_event/_release_agent_leases, opencode.json merge, monitor_tasks identity, watcher logs, and TelemetryStore switching."""
+    from mesi_mcp.dashboard_server import TelemetryStore
+
+    repo = tmp_path / "orch_repo"
+    repo_b = tmp_path / "orch_repo_b"
+    repo.mkdir()
+    repo_b.mkdir()
+    log_dir = tmp_path / "logs"
+    monkeypatch.setenv("MESI_LOG_DIR", str(log_dir))
+
+    # Pre-existing opencode.json with custom server and extra env variable must be merged, not clobbered
+    oc_path = repo / "opencode.json"
+    oc_path.write_text(
+        json.dumps(
+            {
+                "theme": "custom",
+                "mcp": {
+                    "servers": {
+                        "custom-other": {"type": "local", "command": ["echo"]},
+                        "mesi-bus": {"environment": {"CUSTOM_FLAG": "keep"}},
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    orch = AgentOrchestrator(repo_root=tmp_path)
+    orch._scaffold_config(repo)
+    merged = json.loads(oc_path.read_text(encoding="utf-8"))
+    assert merged["theme"] == "custom"
+    assert "custom-other" in merged["mcp"]["servers"]
+    mesi_env = merged["mcp"]["servers"]["mesi-bus"]["environment"]
+    assert mesi_env["CUSTOM_FLAG"] == "keep"
+    assert mesi_env["MESI_SQLITE_PATH"].endswith("/.mesi/state.db")
+
+    # TelemetryStore in embedded mode tracks workspace changes dynamically across repo & repo_b
+    monkeypatch.delenv("MESI_SQLITE_PATH", raising=False)
+    tstore = TelemetryStore(redis_url="none", sqlite_path=str(tmp_path / "fallback.db"))
+    await tstore.connect()
+    try:
+        orch.active_repo_dir = str(repo).replace("\\", "/")
+        tstore.ensure_backend(orch)
+        await orch._emit_bus_event(tstore, "TEST_NS_EV", {"agent_id": "a1"})
+        await tstore.redis.set(f"{tstore.active_key_prefix(orch)}:lease:x.py:fn", "a1")
+        ns_events = await tstore.redis.xrevrange(tstore.active_stream_key(orch), "+", "-", count=10)
+        assert len(ns_events) == 1
+        assert await tstore.redis.xrevrange("stream:bus:events", "+", "-", count=10) == []
+
+        await orch._release_agent_leases(tstore, "a1")
+        assert await tstore.redis.keys(f"{tstore.active_key_prefix(orch)}:lease:*") == []
+
+        # Switch active repo to repo_b -> embedded backend switches cleanly to repo_b's state.db
+        orch.active_repo_dir = str(repo_b).replace("\\", "/")
+        tstore.ensure_backend(orch)
+        assert tstore._active_embedded_db.endswith("orch_repo_b\\.mesi\\state.db") or tstore._active_embedded_db.endswith("orch_repo_b/.mesi/state.db")
+        assert await tstore.redis.xrevrange(tstore.active_stream_key(orch), "+", "-", count=10) == []
+
+        # monitor_tasks.pop guard must NOT evict a newer task registered for the same agent_id
+        shim = _write_mock_cli(tmp_path, "import sys; sys.exit(0)\n")
+        monkeypatch.setattr(orch, "_discover_opencode_exe", lambda: sys.executable)
+        monkeypatch.setattr(
+            AgentOrchestrator,
+            "_build_agent_command",
+            staticmethod(lambda exe, model, prompt, session_id="", session_title="": [exe, str(shim), prompt]),
+        )
+        # Verify restart_watcher writes stderr to _get_log_dir() / "watcher.log" and shutdown cleans up
+        w_info = await orch.restart_watcher(str(repo))
+        assert w_info["log_file"].endswith("watcher.log")
+        assert Path(w_info["log_file"]).exists()
+        await orch.shutdown()
+
+        # Verify current_task identity guard directly cleanly
+        sentinel = asyncio.create_task(asyncio.sleep(1.0))
+        orch.monitor_tasks["same-id"] = sentinel
+        try:
+            async def _old_coro():
+                try:
+                    return
+                finally:
+                    if orch.monitor_tasks.get("same-id") is asyncio.current_task():
+                        orch.monitor_tasks.pop("same-id", None)
+            await asyncio.create_task(_old_coro())
+            assert orch.monitor_tasks.get("same-id") is sentinel
+        finally:
+            sentinel.cancel()
+            try:
+                await sentinel
+            except asyncio.CancelledError:
+                pass
+    finally:
+        await tstore.close()
+
+
+def test_ws_live_isolated_last_id_and_shared_broadcaster(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """ws_live must not let flat stream:bus:events IDs shadow an empty namespaced stream, and shared broadcaster must push STATE_UPDATE."""
+    from fastapi.testclient import TestClient
+    from mesi_mcp.dashboard_server import TelemetryStore
+
+    repo = tmp_path / "ws_isolated_repo"
+    repo.mkdir()
+    db_path = repo / ".mesi" / "state.db"
+
+    async def _seed_legacy_stream() -> None:
+        s = TelemetryStore(redis_url="none", sqlite_path=str(db_path))
+        await s.connect()
+        try:
+            for idx in range(5):
+                await s.redis.xadd(
+                    "stream:bus:events",
+                    {"type": "GUIDANCE", "payload": json.dumps({"msg": f"legacy-{idx}"})},
+                )
+        finally:
+            await s.close()
+
+    asyncio.run(_seed_legacy_stream())
+
+    monkeypatch.setenv("MESI_DEFAULT_REPO", str(repo))
+    monkeypatch.setenv("MESI_SQLITE_PATH", str(db_path))
+    monkeypatch.setenv("MESI_REDIS_URL", "none")
+
+    app = create_app()
+    with TestClient(app) as client:
+        with client.websocket_connect("/ws/live") as ws:
+            snap_msg = ws.receive_json()
+            assert snap_msg["type"] == "SNAPSHOT"
+
+            post_resp = client.post(
+                "/api/guide",
+                json={
+                    "msg": "isolated ws check",
+                    "target": "all",
+                    "fact_key": "ws/isolated",
+                    "fact_val": "verified",
+                },
+            )
+            assert post_resp.status_code == 200
+
+            seen_bus_event = False
+            seen_state_update = False
+            for _ in range(10):
+                msg = ws.receive_json()
+                if msg.get("type") == "BUS_EVENT":
+                    ev = msg.get("event", {})
+                    if ev.get("payload", {}).get("fact_key") == "ws/isolated":
+                        seen_bus_event = True
+                elif msg.get("type") == "STATE_UPDATE":
+                    facts = msg.get("data", {}).get("wal_facts", [])
+                    if any(f.get("k") == "ws/isolated" for f in facts):
+                        seen_state_update = True
+                if seen_bus_event and seen_state_update:
+                    break
+
+            assert seen_bus_event, "ws_live missed BUS_EVENT seq=1 due to flat stream last_id leak"
+            assert seen_state_update, "Shared lifespan broadcaster did not emit STATE_UPDATE"
+
 

@@ -19,6 +19,7 @@ venv/
 htmlcov/
 
 # Local MESI-Bus runtime state (SQLite WAL databases & logs)
+.mesi/
 .mesi_wal.db
 .mesi_wal.db-shm
 .mesi_wal.db-wal
