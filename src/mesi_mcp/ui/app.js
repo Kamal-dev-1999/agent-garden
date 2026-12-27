@@ -37,6 +37,21 @@ const dom = {
   btnPause: document.getElementById("btn-pause"),
   btnClear: document.getElementById("btn-clear"),
 
+  // Responsive drawer toggles & canvas zoom toolbar (index.html shell)
+  appRoot: document.getElementById("app"),
+  btnToggleFleet: document.getElementById("btn-toggle-fleet"),
+  btnToggleRail: document.getElementById("btn-toggle-rail"),
+  btnMobileFleet: document.getElementById("btn-mobile-fleet"),
+  btnMobileRail: document.getElementById("btn-mobile-rail"),
+  drawerBackdrop: document.getElementById("drawer-backdrop"),
+  fleetSidebar: document.getElementById("fleet-sidebar"),
+  scopeRail: document.getElementById("scope-rail"),
+  btnCollapseFleet: document.getElementById("btn-collapse-fleet"),
+  btnCollapseRail: document.getElementById("btn-collapse-rail"),
+  btnZoomIn: document.getElementById("btn-zoom-in"),
+  btnZoomOut: document.getElementById("btn-zoom-out"),
+  btnZoomReset: document.getElementById("btn-zoom-reset"),
+
   repoDirInput: document.getElementById("repo-dir-input"),
   btnBrowseRepo: document.getElementById("btn-browse-repo"),
   btnCheckRepo: document.getElementById("btn-check-repo"),
@@ -158,6 +173,18 @@ let lastGraphNodeCount = -1;
 let selectedLogAgent = "";
 let logPollHandle = null;
 let reconnectDelay = 800;
+
+// Single tracked WebSocket lifecycle (clean exponential-backoff reconnect)
+let ws = null;
+let wsReconnectTimer = null;
+
+// Paused-stream event buffer (flushed on resume)
+let eventBuffer = [];
+
+// Stored 1s ticker interval handle
+let tickerHandle = null;
+
+let zoomLevel = 1;
 
 async function apiGet(url, params = null) {
   const u = new URL(url, location.origin);
@@ -992,8 +1019,93 @@ function pushEventHandler(ev) {
   }
 }
 
+function syncDrawerBackdrop() {
+  const isCompact = window.innerWidth < 1280;
+  const anyDrawerOpen =
+    Boolean(dom.fleetSidebar?.classList.contains("sidebar-open")) ||
+    Boolean(dom.scopeRail?.classList.contains("rail-open"));
+  if (dom.drawerBackdrop) {
+    dom.drawerBackdrop.hidden = !(isCompact && anyDrawerOpen);
+  }
+}
+
+function closeMobileDrawers() {
+  dom.fleetSidebar?.classList.remove("sidebar-open");
+  dom.scopeRail?.classList.remove("rail-open");
+  dom.btnToggleFleet?.setAttribute("aria-expanded", "false");
+  dom.btnMobileFleet?.setAttribute("aria-expanded", "false");
+  dom.btnToggleRail?.setAttribute("aria-expanded", "false");
+  dom.btnMobileRail?.setAttribute("aria-expanded", "false");
+  syncDrawerBackdrop();
+}
+
+function toggleFleetPane(forceState) {
+  if (window.innerWidth >= 1280 && dom.appRoot) {
+    const collapsed =
+      typeof forceState === "boolean"
+        ? !forceState
+        : !dom.appRoot.classList.contains("fleet-collapsed");
+    dom.appRoot.classList.toggle("fleet-collapsed", collapsed);
+    dom.btnToggleFleet?.setAttribute("aria-expanded", String(!collapsed));
+    dom.btnToggleFleet?.classList.toggle("active", !collapsed);
+    requestAnimationFrame(() => {
+      busCanvas?.resize();
+      seqRenderer?.resize?.();
+    });
+    return;
+  }
+  const open =
+    typeof forceState === "boolean"
+      ? forceState
+      : !dom.fleetSidebar?.classList.contains("sidebar-open");
+  if (open) {
+    dom.scopeRail?.classList.remove("rail-open");
+    dom.btnToggleRail?.setAttribute("aria-expanded", "false");
+    dom.btnMobileRail?.setAttribute("aria-expanded", "false");
+  }
+  dom.fleetSidebar?.classList.toggle("sidebar-open", open);
+  dom.btnToggleFleet?.setAttribute("aria-expanded", String(open));
+  dom.btnMobileFleet?.setAttribute("aria-expanded", String(open));
+  syncDrawerBackdrop();
+}
+
+function toggleRailPane(forceState) {
+  if (window.innerWidth >= 1280 && dom.appRoot) {
+    const collapsed =
+      typeof forceState === "boolean"
+        ? !forceState
+        : !dom.appRoot.classList.contains("rail-collapsed");
+    dom.appRoot.classList.toggle("rail-collapsed", collapsed);
+    dom.btnToggleRail?.setAttribute("aria-expanded", String(!collapsed));
+    dom.btnToggleRail?.classList.toggle("active", !collapsed);
+    requestAnimationFrame(() => {
+      busCanvas?.resize();
+      seqRenderer?.resize?.();
+    });
+    return;
+  }
+  const open =
+    typeof forceState === "boolean"
+      ? forceState
+      : !dom.scopeRail?.classList.contains("rail-open");
+  if (open) {
+    dom.fleetSidebar?.classList.remove("sidebar-open");
+    dom.btnToggleFleet?.setAttribute("aria-expanded", "false");
+    dom.btnMobileFleet?.setAttribute("aria-expanded", "false");
+  }
+  dom.scopeRail?.classList.toggle("rail-open", open);
+  dom.btnToggleRail?.setAttribute("aria-expanded", String(open));
+  dom.btnMobileRail?.setAttribute("aria-expanded", String(open));
+  syncDrawerBackdrop();
+}
+
 function showInspector(item) {
   if (!dom.inspector || !dom.inspectorBody || !item) return;
+  if (window.innerWidth < 1280) {
+    toggleRailPane(true);
+  } else if (dom.appRoot?.classList.contains("rail-collapsed")) {
+    toggleRailPane(true);
+  }
   dom.inspector.classList.add("open");
   if (dom.inspectorTitle) {
     dom.inspectorTitle.textContent =
@@ -1047,7 +1159,12 @@ function switchTab(tabName) {
 
   if (tabName === "graph" && busCanvas) busCanvas.resize();
   if (tabName === "comms" && seqRenderer) {
-    seqRenderer.update(currentSnapshot.agents || [], liveEvents);
+    seqRenderer.update(
+      currentSnapshot.agents || [],
+      liveEvents,
+      dom.commsPairFilter?.value || "ALL",
+    );
+    if (typeof seqRenderer.resize === "function") seqRenderer.resize();
   }
   if (tabName === "logs" && selectedLogAgent) {
     pollAgentLogs(selectedLogAgent);
@@ -1083,6 +1200,7 @@ async function pollAgentLogs(agentId) {
 function openLogsForAgent(agentId) {
   selectedLogAgent = agentId;
   if (dom.logAgentSelect) dom.logAgentSelect.value = agentId;
+  if (window.innerWidth < 1280) closeMobileDrawers();
   switchTab("logs");
   pollAgentLogs(agentId);
   if (logPollHandle) clearInterval(logPollHandle);
@@ -1094,8 +1212,26 @@ function openLogsForAgent(agentId) {
 }
 
 function connectWS() {
+  // Single tracked WebSocket lifecycle: never open a duplicate socket.
+  if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
+    return;
+  }
+  if (wsReconnectTimer) {
+    clearTimeout(wsReconnectTimer);
+    wsReconnectTimer = null;
+  }
+  if (ws) {
+    try {
+      ws.close();
+    } catch {
+      /* ignore */
+    }
+    ws = null;
+  }
+
   const proto = location.protocol === "https:" ? "wss:" : "ws:";
-  const ws = new WebSocket(`${proto}//${location.host}/ws/live`);
+  const socket = new WebSocket(`${proto}//${location.host}/ws/live`);
+  ws = socket;
 
   ws.onopen = () => {
     reconnectDelay = 800;
@@ -1103,35 +1239,81 @@ function connectWS() {
       dom.wsStatus.textContent = "LIVE";
       dom.wsStatus.className = "pill pill-ok";
     }
+    // Flush paused-stream event buffer on resume/reconnect
+    flushEventBuffer();
   };
 
   ws.onmessage = (ev) => {
-    if (paused) return;
     let msg;
     try {
       msg = JSON.parse(ev.data);
     } catch {
       return;
     }
-    if (msg.type === "SNAPSHOT" && msg.data) {
-      liveEvents = (msg.data.events || []).slice();
-      renderSnapshot(msg.data);
-    } else if (msg.type === "BUS_EVENT") {
-      const e = msg.event || msg.data;
-      if (e) pushEventHandler(e);
-    } else if (msg.type === "STATE_UPDATE" && msg.data) {
-      renderSnapshot(msg.data);
+    try {
+      if (paused) {
+        // Buffer live events while paused; flush on resume
+        eventBuffer.push(msg);
+        return;
+      }
+      if (msg.type === "SNAPSHOT" && msg.data) {
+        liveEvents = (msg.data.events || []).slice();
+        renderSnapshot(msg.data);
+      } else if (msg.type === "BUS_EVENT") {
+        const e = msg.event || msg.data;
+        if (e) pushEventHandler(e);
+      } else if (msg.type === "STATE_UPDATE" && msg.data) {
+        renderSnapshot(msg.data);
+      }
+    } catch (err) {
+      // Render guard: a bad message must not kill the WS pipeline
+      setFeedback(`Bus message render error: ${err.message}`, "err");
     }
   };
 
   ws.onclose = () => {
+    if (ws === socket) ws = null;
     if (dom.wsStatus) {
       dom.wsStatus.textContent = "RECONNECTING";
       dom.wsStatus.className = "pill pill-warn";
     }
-    setTimeout(connectWS, reconnectDelay);
+    // Clean exponential-backoff reconnect (single timer)
+    if (wsReconnectTimer) clearTimeout(wsReconnectTimer);
+    wsReconnectTimer = setTimeout(() => {
+      wsReconnectTimer = null;
+      connectWS();
+    }, reconnectDelay);
     reconnectDelay = Math.min(12000, Math.floor(reconnectDelay * 1.5));
   };
+
+  ws.onerror = () => {
+    // onclose drives reconnection; keep status visible
+    if (dom.wsStatus) {
+      dom.wsStatus.textContent = "RECONNECTING";
+      dom.wsStatus.className = "pill pill-warn";
+    }
+  };
+}
+
+function flushEventBuffer() {
+  if (paused || !eventBuffer.length) return;
+  const buffered = eventBuffer.slice();
+  eventBuffer = [];
+  for (const msg of buffered) {
+    try {
+      if (msg.type === "SNAPSHOT" && msg.data) {
+        liveEvents = (msg.data.events || []).slice();
+        renderSnapshot(msg.data);
+      } else if (msg.type === "BUS_EVENT") {
+        const e = msg.event || msg.data;
+        if (e) pushEventHandler(e);
+      } else if (msg.type === "STATE_UPDATE" && msg.data) {
+        renderSnapshot(msg.data);
+      }
+    } catch (err) {
+      setFeedback(`Buffered event render error: ${err.message}`, "err");
+    }
+  }
 }
 
 function bindEvents() {
@@ -1205,8 +1387,18 @@ function bindEvents() {
     }
   });
   document.addEventListener("keydown", (ev) => {
-    if (ev.key === "Escape" && dom.workspaceModal && !dom.workspaceModal.hidden) {
+    if (ev.key !== "Escape") return;
+    if (dom.workspaceModal && !dom.workspaceModal.hidden) {
       closeWorkspaceModal();
+      return;
+    }
+    if (dom.inspector && dom.inspector.classList.contains("open")) {
+      dom.inspector.classList.remove("open");
+      return;
+    }
+    if (dom.fleetSidebar?.classList.contains("sidebar-open") || dom.scopeRail?.classList.contains("rail-open")) {
+      closeMobileDrawers();
+      return;
     }
   });
 
@@ -1424,6 +1616,8 @@ function bindEvents() {
     paused = !paused;
     dom.btnPause.textContent = paused ? "Resume" : "Pause";
     dom.btnPause.classList.toggle("active", paused);
+    // Flush paused-stream event buffer on resume
+    if (!paused) flushEventBuffer();
   });
 
   dom.btnClear?.addEventListener("click", () => {
@@ -1474,7 +1668,16 @@ function bindEvents() {
     if (busCanvas) busCanvas.setShowFiles(showFiles);
   });
 
-  dom.commsPairFilter?.addEventListener("change", renderPeerDialogues);
+  dom.commsPairFilter?.addEventListener("change", () => {
+    renderPeerDialogues();
+    if (seqRenderer) {
+      seqRenderer.update(
+        currentSnapshot.agents || [],
+        liveEvents,
+        dom.commsPairFilter?.value || "ALL",
+      );
+    }
+  });
 
   dom.logAgentSelect?.addEventListener("change", () => {
     if (dom.logAgentSelect.value) openLogsForAgent(dom.logAgentSelect.value);
@@ -1521,6 +1724,50 @@ function bindEvents() {
     if (dom.vaultTomb) dom.vaultTomb.hidden = false;
     if (dom.vaultWal) dom.vaultWal.hidden = true;
   });
+
+  // Responsive drawer & desktop collapse toggles + backdrop
+  dom.btnToggleFleet?.addEventListener("click", () => toggleFleetPane());
+  dom.btnMobileFleet?.addEventListener("click", () => toggleFleetPane(true));
+  dom.btnCollapseFleet?.addEventListener("click", () => toggleFleetPane(false));
+  dom.btnToggleRail?.addEventListener("click", () => toggleRailPane());
+  dom.btnMobileRail?.addEventListener("click", () => toggleRailPane(true));
+  dom.btnCollapseRail?.addEventListener("click", () => toggleRailPane(false));
+  dom.drawerBackdrop?.addEventListener("click", closeMobileDrawers);
+
+  // Canvas zoom toolbar buttons
+  dom.btnZoomIn?.addEventListener("click", () => {
+    if (busCanvas && typeof busCanvas.zoomIn === "function") {
+      busCanvas.zoomIn();
+      zoomLevel = Math.min(2.5, (zoomLevel || 1) + 0.2);
+    }
+  });
+  dom.btnZoomOut?.addEventListener("click", () => {
+    if (busCanvas && typeof busCanvas.zoomOut === "function") {
+      busCanvas.zoomOut();
+      zoomLevel = Math.max(0.45, (zoomLevel || 1) - 0.2);
+    }
+  });
+  dom.btnZoomReset?.addEventListener("click", () => {
+    if (busCanvas && typeof busCanvas.resetZoom === "function") {
+      busCanvas.resetZoom();
+      zoomLevel = 1;
+    } else if (busCanvas) {
+      busCanvas.resize();
+    }
+  });
+
+  // Resize canvases and sync drawers on viewport resize
+  window.addEventListener("resize", () => {
+    if (window.innerWidth >= 1280) closeMobileDrawers();
+    syncDrawerBackdrop();
+    if (busCanvas) busCanvas.resize();
+    if (seqRenderer && typeof seqRenderer.resize === "function") seqRenderer.resize();
+  });
+
+  dom.btnToggleFleet?.setAttribute("aria-expanded", "true");
+  dom.btnToggleFleet?.classList.add("active");
+  dom.btnToggleRail?.setAttribute("aria-expanded", "true");
+  dom.btnToggleRail?.classList.add("active");
 
   dom.inspectorOpen?.addEventListener("click", () => dom.inspector?.classList.toggle("open"));
   dom.inspectorClose?.addEventListener("click", () => dom.inspector?.classList.remove("open"));
@@ -1586,7 +1833,7 @@ async function initMissionControl() {
   connectWS();
 
   // Single clean 1s ticker for live clocks, cooldown countdowns, lease TTL bars, and sparkline
-  setInterval(() => {
+  tickerHandle = setInterval(() => {
     const nowSec = Date.now() / 1000;
     dom.fleetRoster?.querySelectorAll(".agent-card").forEach((card) => {
       const aid = card.dataset.agentId;

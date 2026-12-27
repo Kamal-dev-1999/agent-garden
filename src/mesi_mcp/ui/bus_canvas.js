@@ -24,7 +24,7 @@ function agentColor(id) {
 }
 
 function roundRect(ctx, x, y, w, h, r) {
-  const rad = Math.min(r, w / 2, h / 2);
+  const rad = Math.max(0, Math.min(r, w / 2, h / 2));
   ctx.beginPath();
   ctx.moveTo(x + rad, y);
   ctx.arcTo(x + w, y, x + w, y + h, rad);
@@ -51,13 +51,24 @@ export class MesiBusCanvas {
     this.viewWidth = 800;
     this.viewHeight = 460;
 
+    this.zoom = 1;
+    this.panX = 0;
+    this.panY = 0;
+    this._dragging = false;
+    this._dragMoved = false;
+    this._dragStartX = 0;
+    this._dragStartY = 0;
+    this._panOriginX = 0;
+    this._panOriginY = 0;
+    this._hoveredId = null;
+
     this.colors = {
-      bg: "#070b14",
-      card: "#0f172a",
-      cardSel: "#1e293b",
+      bg: "#050810",
+      card: "#0d1628",
+      cardSel: "#172542",
       border: "rgba(148, 163, 184, 0.28)",
-      fg: "#e2e8f0",
-      muted: "#94a3b8",
+      fg: "#e6edf7",
+      muted: "#8496b2",
       M: "#f59e0b",
       E: "#38bdf8",
       S: "#22c55e",
@@ -85,37 +96,91 @@ export class MesiBusCanvas {
       events: [],
     };
     this.graphData = { nodes: [], edges: [] };
-    this.showFiles = true;
-    this.showGraph = true;
-    this.selectedId = null;
     this.agentNodes = [];
     this.fileNodes = [];
-    this.graphEdges = [];
     this.commEdges = [];
+    this.graphEdges = [];
     this.packets = [];
     this.shockwaves = [];
+    this.selectedId = null;
+    this.showFiles = true;
+    this.showGraph = true;
     this.phase = 0;
     this.running = true;
 
     this.resize = this.resize.bind(this);
     this._animate = this._animate.bind(this);
     this._handleClick = this._handleClick.bind(this);
+    this._handleWheel = this._handleWheel.bind(this);
+    this._handleMouseDown = this._handleMouseDown.bind(this);
+    this._handleMouseMove = this._handleMouseMove.bind(this);
+    this._handleMouseUp = this._handleMouseUp.bind(this);
+    this._handleDblClick = this._handleDblClick.bind(this);
 
     window.addEventListener("resize", this.resize);
     this.canvas.addEventListener("click", this._handleClick);
+    this.canvas.addEventListener("wheel", this._handleWheel, { passive: false });
+    this.canvas.addEventListener("mousedown", this._handleMouseDown);
+    window.addEventListener("mousemove", this._handleMouseMove);
+    window.addEventListener("mouseup", this._handleMouseUp);
+    this.canvas.addEventListener("dblclick", this._handleDblClick);
+
+    if (typeof ResizeObserver === "function" && this.canvas.parentElement) {
+      this._ro = new ResizeObserver(() => this.resize());
+      this._ro.observe(this.canvas.parentElement);
+    }
+
     this.resize();
     requestAnimationFrame(this._animate);
   }
 
   resize() {
-    const rect = this.canvas.getBoundingClientRect();
+    const parent = this.canvas.parentElement;
+    const rect = parent ? parent.getBoundingClientRect() : this.canvas.getBoundingClientRect();
     this.dpr = window.devicePixelRatio || 1;
-    this.viewWidth = Math.max(360, rect.width || 800);
-    this.viewHeight = Math.max(260, rect.height || 460);
+    this.viewWidth = Math.max(280, Math.floor(rect.width || 800));
+    this.viewHeight = Math.max(240, Math.floor(rect.height || 460));
     this.canvas.width = Math.floor(this.viewWidth * this.dpr);
     this.canvas.height = Math.floor(this.viewHeight * this.dpr);
     this.ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
     this._layout();
+  }
+
+  zoomIn() {
+    this._zoomBy(1.18, this.viewWidth * 0.5, this.viewHeight * 0.5);
+  }
+
+  zoomOut() {
+    this._zoomBy(1 / 1.18, this.viewWidth * 0.5, this.viewHeight * 0.5);
+  }
+
+  resetZoom() {
+    this.zoom = 1;
+    this.panX = 0;
+    this.panY = 0;
+    this._layout();
+  }
+
+  resetView() {
+    this.resetZoom();
+  }
+
+  _zoomBy(factor, cx, cy) {
+    const prevZoom = this.zoom;
+    const nextZoom = Math.min(2.5, Math.max(0.45, prevZoom * factor));
+    if (Math.abs(nextZoom - prevZoom) < 1e-4) return;
+    const wx = (cx - this.panX) / prevZoom;
+    const wy = (cy - this.panY) / prevZoom;
+    this.zoom = nextZoom;
+    this.panX = cx - wx * nextZoom;
+    this.panY = cy - wy * nextZoom;
+  }
+
+  _toWorld(screenX, screenY) {
+    return {
+      x: (screenX - this.panX) / this.zoom,
+      y: (screenY - this.panY) / this.zoom,
+    };
   }
 
   setShowFiles(show) {
@@ -125,6 +190,12 @@ export class MesiBusCanvas {
 
   setShowGraph(show) {
     this.showGraph = Boolean(show);
+    this._layout();
+  }
+
+  setOptions(opts = {}) {
+    if (typeof opts.showFiles === "boolean") this.showFiles = opts.showFiles;
+    if (typeof opts.showGraph === "boolean") this.showGraph = opts.showGraph;
     this._layout();
   }
 
@@ -164,13 +235,19 @@ export class MesiBusCanvas {
         alpha: 0.9,
         color: this.colors.I,
       });
-      // Reverse-BFS multi-hop blast shockwave packets along affected dependent files
       const affected = Array.isArray(p.affected_files) ? p.affected_files : [];
       for (const depPath of affected) {
         if (!depPath || depPath === filePath) continue;
         const depNode = this.fileNodes.find((f) => f.id === depPath);
         if (depNode) {
-          this.packets.push(this._makePacket({ x: waveOrigin.x, y: waveOrigin.y }, { x: depNode.x, y: depNode.y }, this.colors.I, true));
+          this.packets.push(
+            this._makePacket(
+              { x: waveOrigin.x, y: waveOrigin.y },
+              { x: depNode.x, y: depNode.y },
+              this.colors.I,
+              true,
+            ),
+          );
         }
       }
     }
@@ -186,7 +263,7 @@ export class MesiBusCanvas {
     }
 
     const dstAgent = targetId ? this.agentNodes.find((n) => n.id === targetId) : null;
-    const dstFile = filePath ? this.fileNodes.find((n) => n.id === filePath) : null;
+    const dstFile = filePath ? this.fileNodes.find((f) => f.id === filePath) : null;
     const end = dstAgent
       ? { x: dstAgent.x, y: dstAgent.y }
       : dstFile
@@ -200,13 +277,14 @@ export class MesiBusCanvas {
     const mx = (start.x + end.x) * 0.5;
     const my = (start.y + end.y) * 0.5;
     const dx = end.x - start.x;
-    const curveLift = isArc || Math.abs(start.y - end.y) < 30 ? -Math.min(75, Math.abs(dx) * 0.25 + 28) : 0;
+    const curveLift =
+      isArc || Math.abs(start.y - end.y) < 30 ? -Math.min(75, Math.abs(dx) * 0.25 + 28) : 0;
     return {
       p0: { x: start.x, y: start.y },
       p1: { x: mx, y: my + curveLift },
       p2: { x: end.x, y: end.y },
       t: 0,
-      speed: 0.024,
+      speed: 0.025,
       color,
     };
   }
@@ -214,13 +292,14 @@ export class MesiBusCanvas {
   _layout() {
     const w = this.viewWidth;
     const h = this.viewHeight;
+    const compact = w < 560;
+    const margin = compact ? 18 : 36;
     const agents = this.snapshot.agents || [];
     const managedMap = new Map(
       (this.snapshot.managed_agents || []).map((m) => [m.id, m]),
     );
     const events = this.snapshot.events || [];
 
-    // Count messages sent/received per agent
     const msgCounts = new Map();
     const lastAction = new Map();
     for (const ev of events) {
@@ -232,22 +311,26 @@ export class MesiBusCanvas {
       }
     }
 
-    // Place agents in clean staggered arc at upper half so peer arcs are unmistakable
     const n = agents.length;
-    const topY = this.showFiles ? Math.min(115, h * 0.24) : h * 0.34;
-    const spanW = Math.max(240, w - 80);
-    const nodeW = Math.min(184, Math.max(122, spanW / Math.max(n, 1) - 18));
+    const topY = this.showFiles ? Math.max(88, Math.min(126, h * 0.25)) : h * 0.34;
+    const spanW = Math.max(180, w - margin * 2);
+    const gap = compact ? 8 : 16;
+    const nodeW = Math.min(196, Math.max(96, (spanW - gap * Math.max(0, n - 1)) / Math.max(n, 1)));
 
     this.agentNodes = agents.map((ag, idx) => {
-      const frac = n === 1 ? 0.5 : idx / (n - 1);
-      const x = n === 1 ? w * 0.5 : 40 + nodeW * 0.5 + frac * (spanW - nodeW);
-      const arch = n > 2 ? Math.sin(frac * Math.PI) * 32 : 0;
+      const totalSpan = n * nodeW + Math.max(0, n - 1) * gap;
+      const startX = (w - totalSpan) * 0.5;
+      const x = n === 1 ? w * 0.5 : startX + idx * (nodeW + gap) + nodeW * 0.5;
+      const frac = n <= 1 ? 0.5 : idx / (n - 1);
+      const arch = n > 2 ? Math.sin(frac * Math.PI) * (compact ? 14 : 26) : 0;
       const y = topY - arch * 0.45;
       const mgr = managedMap.get(ag.id);
       const pStatus = mgr ? mgr.status : ag.process_status || "bus";
       const isRunning = pStatus === "running";
       const isWaiting = pStatus === "queued" || pStatus === "cooling_down" || pStatus === "retrying";
-      const isRateLimited = Boolean((mgr && mgr.rate_limited) || ag.rate_limited || pStatus === "cooling_down");
+      const isRateLimited = Boolean(
+        (mgr && mgr.rate_limited) || ag.rate_limited || pStatus === "cooling_down",
+      );
 
       const isPaused = Boolean(ag.paused || (mgr && mgr.paused) || ag.state === "paused");
       let mesi = "S";
@@ -271,7 +354,7 @@ export class MesiBusCanvas {
         x,
         y,
         w: nodeW,
-        h: 58,
+        h: compact ? 54 : 62,
         data: { ...ag, managed: mgr || null },
       };
     });
@@ -299,11 +382,12 @@ export class MesiBusCanvas {
       }
     }
 
-    const files = Array.from(fileMap.values()).slice(0, 7);
-    if (this.showGraph && files.length < 7 && Array.isArray(this.graphData?.nodes)) {
+    const maxFiles = compact ? 4 : 7;
+    const files = Array.from(fileMap.values()).slice(0, maxFiles);
+    if (this.showGraph && this.showFiles && files.length < maxFiles && Array.isArray(this.graphData?.nodes)) {
       const seenFiles = new Set(files.map((x) => x.file));
       for (const gn of this.graphData.nodes) {
-        if (files.length >= 7) break;
+        if (files.length >= maxFiles) break;
         if (gn.rel_path && !seenFiles.has(gn.rel_path)) {
           seenFiles.add(gn.rel_path);
           files.push({
@@ -316,21 +400,24 @@ export class MesiBusCanvas {
         }
       }
     }
+
     const fn = files.length;
-    const fSpanW = Math.max(240, w - 80);
-    const fNodeW = Math.min(176, Math.max(118, fSpanW / Math.max(fn, 1) - 16));
-    const fileY = h - 78;
+    const fSpanW = Math.max(180, w - margin * 2);
+    const fGap = compact ? 8 : 14;
+    const fNodeW = Math.min(180, Math.max(92, (fSpanW - fGap * Math.max(0, fn - 1)) / Math.max(fn, 1)));
+    const fileY = h - (compact ? 112 : 114);
 
     this.fileNodes = files.map((entry, idx) => {
-      const frac = fn === 1 ? 0.5 : idx / (fn - 1);
-      const x = fn === 1 ? w * 0.5 : 40 + fNodeW * 0.5 + frac * (fSpanW - fNodeW);
+      const totalSpan = fn * fNodeW + Math.max(0, fn - 1) * fGap;
+      const startX = (w - totalSpan) * 0.5;
+      const x = fn === 1 ? w * 0.5 : startX + idx * (fNodeW + fGap) + fNodeW * 0.5;
       let mesi = "S";
       if (entry.invalidations.length > 0) mesi = "I";
       else if (entry.leases.length > 0) mesi = "E";
       return {
         kind: "file",
         id: entry.file,
-        label: entry.file.split("/").slice(-2).join("/"),
+        label: entry.file.split("/").pop() || entry.file,
         mesi,
         x,
         y: fileY,
@@ -340,7 +427,7 @@ export class MesiBusCanvas {
       };
     });
 
-    // Aggregate Agent <-> Agent & Agent <-> File communication edges from events
+    // Aggregate Agent <-> Agent & Agent <-> File communication edges
     const edgeMap = new Map();
     const agentNodeMap = new Map(this.agentNodes.map((a) => [a.id, a]));
     const fileNodeMap = new Map(this.fileNodes.map((f) => [f.id, f]));
@@ -398,14 +485,18 @@ export class MesiBusCanvas {
 
     this.commEdges = Array.from(edgeMap.values());
 
-    // Extract visible file-to-file Code Property Graph dependency edges
+    // Extract visible Code Property Graph dependency edges between displayed files
     const visibleGraphEdges = [];
     if (this.showGraph && this.showFiles && Array.isArray(this.graphData?.edges)) {
       const gNodes = new Map((this.graphData.nodes || []).map((n) => [n.id, n]));
       const seenPairs = new Set();
       for (const ge of this.graphData.edges) {
-        const sRel = gNodes.get(ge.src)?.rel_path || (ge.src.startsWith("file:") ? ge.src.slice(5) : ge.src.split(":")[1]);
-        const dRel = gNodes.get(ge.dst)?.rel_path || (ge.dst.startsWith("file:") ? ge.dst.slice(5) : ge.dst.split(":")[1]);
+        const sRel =
+          gNodes.get(ge.src)?.rel_path ||
+          (ge.src.startsWith("file:") ? ge.src.slice(5) : ge.src.split(":")[1]);
+        const dRel =
+          gNodes.get(ge.dst)?.rel_path ||
+          (ge.dst.startsWith("file:") ? ge.dst.slice(5) : ge.dst.split(":")[1]);
         const sNode = sRel ? fileNodeMap.get(sRel) : null;
         const dNode = dRel ? fileNodeMap.get(dRel) : null;
         if (!sNode || !dNode || sNode === dNode) continue;
@@ -431,11 +522,8 @@ export class MesiBusCanvas {
     return { p0, p1, p2 };
   }
 
-  _handleClick(ev) {
-    const rect = this.canvas.getBoundingClientRect();
-    const mx = ev.clientX - rect.left;
-    const my = ev.clientY - rect.top;
-
+  _hitTest(screenX, screenY) {
+    const { x: mx, y: my } = this._toWorld(screenX, screenY);
     for (const node of [...this.agentNodes, ...this.fileNodes]) {
       if (
         mx >= node.x - node.w / 2 &&
@@ -443,22 +531,81 @@ export class MesiBusCanvas {
         my >= node.y - node.h / 2 &&
         my <= node.y + node.h / 2
       ) {
-        this.selectedId = node.id;
-        this.onSelect(node);
-        return;
+        return node;
       }
     }
-
     for (const edge of this.commEdges) {
       const { p0, p1, p2 } = this._edgeCurve(edge);
       for (let step = 0; step <= 16; step++) {
         const pt = quadPoint(p0, p1, p2, step / 16);
         if (Math.hypot(mx - pt.x, my - pt.y) <= 13) {
-          this.selectedId = edge.id;
-          this.onSelect(edge);
-          return;
+          return edge;
         }
       }
+    }
+    return null;
+  }
+
+  _handleWheel(ev) {
+    ev.preventDefault();
+    const rect = this.canvas.getBoundingClientRect();
+    const factor = ev.deltaY < 0 ? 1.12 : 1 / 1.12;
+    this._zoomBy(factor, ev.clientX - rect.left, ev.clientY - rect.top);
+  }
+
+  _handleMouseDown(ev) {
+    if (ev.button !== 0) return;
+    this._dragging = true;
+    this._dragMoved = false;
+    this._dragStartX = ev.clientX;
+    this._dragStartY = ev.clientY;
+    this._panOriginX = this.panX;
+    this._panOriginY = this.panY;
+  }
+
+  _handleMouseMove(ev) {
+    if (this._dragging) {
+      const dx = ev.clientX - this._dragStartX;
+      const dy = ev.clientY - this._dragStartY;
+      if (Math.hypot(dx, dy) > 4) this._dragMoved = true;
+      if (this._dragMoved) {
+        this.panX = this._panOriginX + dx;
+        this.panY = this._panOriginY + dy;
+      }
+      return;
+    }
+    const rect = this.canvas.getBoundingClientRect();
+    if (
+      ev.clientX < rect.left ||
+      ev.clientX > rect.right ||
+      ev.clientY < rect.top ||
+      ev.clientY > rect.bottom
+    ) {
+      return;
+    }
+    const hit = this._hitTest(ev.clientX - rect.left, ev.clientY - rect.top);
+    this._hoveredId = hit ? hit.id : null;
+    this.canvas.style.cursor = hit ? "pointer" : "grab";
+  }
+
+  _handleMouseUp() {
+    this._dragging = false;
+  }
+
+  _handleDblClick() {
+    this.resetZoom();
+  }
+
+  _handleClick(ev) {
+    if (this._dragMoved) {
+      this._dragMoved = false;
+      return;
+    }
+    const rect = this.canvas.getBoundingClientRect();
+    const hit = this._hitTest(ev.clientX - rect.left, ev.clientY - rect.top);
+    if (hit) {
+      this.selectedId = hit.id;
+      this.onSelect(hit);
     }
   }
 
@@ -473,29 +620,51 @@ export class MesiBusCanvas {
     const ctx = this.ctx;
     const w = this.viewWidth;
     const h = this.viewHeight;
-    const hubY = this.showFiles ? h * 0.55 : h * 0.72;
+    const hubY = this.showFiles ? h * 0.48 : h * 0.68;
     const hubX = w * 0.5;
 
     ctx.clearRect(0, 0, w, h);
 
-    // Subtle MESI Bus Hub
+    ctx.save();
+    ctx.translate(this.panX, this.panY);
+    ctx.scale(this.zoom, this.zoom);
+
+    // Coherency Bus Spine + Tap Drop-Lines
     const pulseR = 26 + 5 * Math.sin(this.phase * 0.9);
-    ctx.strokeStyle = "rgba(56, 189, 248, 0.16)";
+    ctx.strokeStyle = "rgba(56, 189, 248, 0.22)";
     ctx.lineWidth = 1.5;
     ctx.beginPath();
-    ctx.moveTo(40, hubY);
-    ctx.lineTo(w - 40, hubY);
+    ctx.moveTo(32, hubY);
+    ctx.lineTo(w - 32, hubY);
     ctx.stroke();
 
-    ctx.fillStyle = "#0b1426";
-    ctx.strokeStyle = "rgba(56, 189, 248, 0.65)";
-    ctx.lineWidth = 1.5;
+    for (const node of this.agentNodes) {
+      ctx.strokeStyle = "rgba(148, 163, 184, 0.14)";
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(node.x, node.y + node.h * 0.5);
+      ctx.lineTo(node.x, hubY);
+      ctx.stroke();
+    }
+    for (const fnode of this.fileNodes) {
+      ctx.strokeStyle = "rgba(148, 163, 184, 0.14)";
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(fnode.x, hubY);
+      ctx.lineTo(fnode.x, fnode.y - fnode.h * 0.5);
+      ctx.stroke();
+    }
+
+    // Central MESI Bus Core
+    ctx.fillStyle = "#081224";
+    ctx.strokeStyle = "rgba(56, 189, 248, 0.7)";
+    ctx.lineWidth = 1.6;
     ctx.beginPath();
     ctx.arc(hubX, hubY, 24, 0, Math.PI * 2);
     ctx.fill();
     ctx.stroke();
 
-    ctx.strokeStyle = "rgba(56, 189, 248, 0.25)";
+    ctx.strokeStyle = "rgba(56, 189, 248, 0.24)";
     ctx.beginPath();
     ctx.arc(hubX, hubY, pulseR, 0, Math.PI * 2);
     ctx.stroke();
@@ -505,7 +674,7 @@ export class MesiBusCanvas {
     ctx.textAlign = "center";
     ctx.fillText("MESI BUS", hubX, hubY + 3);
 
-    // Draw Code Property Graph file dependency arcs (IMPORTS / CALLS / INHERITS / TESTS)
+    // Code Property Graph Dependency Arcs
     if (this.showGraph && this.graphEdges.length > 0) {
       for (const ge of this.graphEdges) {
         const x0 = ge.fromNode.x;
@@ -517,11 +686,11 @@ export class MesiBusCanvas {
         ctx.save();
         ctx.strokeStyle =
           ge.kind === "CALLS"
-            ? "rgba(34, 211, 238, 0.45)"
+            ? "rgba(34, 211, 238, 0.5)"
             : ge.kind === "TESTS"
-              ? "rgba(167, 139, 250, 0.4)"
-              : "rgba(148, 163, 184, 0.3)";
-        ctx.lineWidth = 1.25;
+              ? "rgba(167, 139, 250, 0.45)"
+              : "rgba(148, 163, 184, 0.34)";
+        ctx.lineWidth = 1.3;
         ctx.setLineDash([3, 3]);
         ctx.beginPath();
         ctx.moveTo(x0, y0);
@@ -531,19 +700,23 @@ export class MesiBusCanvas {
       }
     }
 
-    // Draw Communication Edges
+    // Communication Edges
     for (const edge of this.commEdges) {
       const { p0, p1, p2 } = this._edgeCurve(edge);
-      const isConflict = edge.lastType === "AST_SIG_CHANGED" || edge.lastType === "MESI_INVALIDATE" || edge.lastType === "TOMBSTONE";
+      const isConflict =
+        edge.lastType === "AST_SIG_CHANGED" ||
+        edge.lastType === "MESI_INVALIDATE" ||
+        edge.lastType === "TOMBSTONE";
       const color = isConflict
-        ? "rgba(244, 63, 94, 0.72)"
+        ? "rgba(244, 63, 94, 0.78)"
         : edge.isPeerToPeer
-          ? "rgba(52, 211, 153, 0.62)"
-          : "rgba(56, 189, 248, 0.36)";
+          ? "rgba(52, 211, 153, 0.68)"
+          : "rgba(56, 189, 248, 0.38)";
 
+      const active = this.selectedId === edge.id || this._hoveredId === edge.id;
       ctx.save();
-      ctx.strokeStyle = this.selectedId === edge.id ? "#ffffff" : color;
-      ctx.lineWidth = this.selectedId === edge.id ? 2.6 : edge.isPeerToPeer ? 2.0 : 1.4;
+      ctx.strokeStyle = active ? "#ffffff" : color;
+      ctx.lineWidth = active ? 2.6 : edge.isPeerToPeer ? 2.0 : 1.4;
       if (edge.isBroadcast || isConflict) ctx.setLineDash([5, 4]);
       ctx.beginPath();
       ctx.moveTo(p0.x, p0.y);
@@ -551,19 +724,18 @@ export class MesiBusCanvas {
       ctx.stroke();
       ctx.restore();
 
-      // Count pill on midpoint of peer edges
       if (edge.isPeerToPeer) {
         const mid = quadPoint(p0, p1, p2, 0.5);
-        const txt = `${edge.events.length}× ${edge.lastType.slice(0, 6)}`;
+        const txt = `${edge.events.length}× ${edge.lastType.slice(0, 8)}`;
         ctx.font = "600 9px monospace";
         const tw = ctx.measureText(txt).width + 10;
-        ctx.fillStyle = "#0b1324";
+        ctx.fillStyle = "#081224";
         ctx.strokeStyle = color;
         ctx.lineWidth = 1;
         roundRect(ctx, mid.x - tw / 2, mid.y - 8, tw, 16, 8);
         ctx.fill();
         ctx.stroke();
-        ctx.fillStyle = "#e2e8f0";
+        ctx.fillStyle = "#e6edf7";
         ctx.textAlign = "center";
         ctx.fillText(txt, mid.x, mid.y + 3);
       }
@@ -601,28 +773,40 @@ export class MesiBusCanvas {
       ctx.restore();
     }
 
-    // Empty state guidance
+    // Crisp Executive Empty State
     if (this.agentNodes.length === 0 && this.fileNodes.length === 0) {
-      ctx.fillStyle = this.colors.muted;
-      ctx.font = "13px sans-serif";
+      const boxW = Math.min(430, w - 40);
+      const boxX = (w - boxW) * 0.5;
+      const boxY = Math.max(46, hubY - 96);
+      ctx.fillStyle = "rgba(13, 22, 40, 0.85)";
+      ctx.strokeStyle = "rgba(56, 189, 248, 0.25)";
+      ctx.lineWidth = 1;
+      roundRect(ctx, boxX, boxY, boxW, 56, 10);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = "#e6edf7";
+      ctx.font = "600 12px sans-serif";
       ctx.textAlign = "center";
+      ctx.fillText("Swarm Coherency Topology Idle", w * 0.5, boxY + 23);
+      ctx.fillStyle = this.colors.muted;
+      ctx.font = "11px sans-serif";
       ctx.fillText(
-        "No active agents yet — choose count & click Launch Swarm, or click Simulate.",
+        "Select a workspace & click Launch, or click Simulate for a live demo.",
         w * 0.5,
-        h * 0.42,
+        boxY + 41,
       );
     }
 
-    // Draw Agent Nodes
     for (const node of this.agentNodes) this._drawAgentNode(ctx, node);
-    // Draw File Nodes
     for (const node of this.fileNodes) this._drawFileNode(ctx, node);
+
+    ctx.restore();
   }
 
   _drawAgentNode(ctx, node) {
     const x0 = node.x - node.w / 2;
     const y0 = node.y - node.h / 2;
-    const selected = this.selectedId === node.id;
+    const selected = this.selectedId === node.id || this._hoveredId === node.id;
     const mesiColor = this.colors[node.mesi] || this.colors.S;
 
     if (node.running || node.rateLimited || node.waiting) {
@@ -631,7 +815,7 @@ export class MesiBusCanvas {
       ctx.strokeStyle = node.rateLimited
         ? `rgba(245, 158, 11, ${glow})`
         : node.waiting
-          ? `rgba(56, 189, 248, ${glow * 0.8})`
+          ? `rgba(56, 189, 248, ${glow * 0.85})`
           : `rgba(34, 197, 94, ${glow})`;
       ctx.lineWidth = 4;
       roundRect(ctx, x0 - 3, y0 - 3, node.w + 6, node.h + 6, 10);
@@ -654,29 +838,26 @@ export class MesiBusCanvas {
     ctx.fill();
     ctx.stroke();
 
-    // Accent strip on left
     ctx.fillStyle = node.accent;
     roundRect(ctx, x0 + 1, y0 + 6, 4, node.h - 12, 2);
     ctx.fill();
 
-    // Agent ID
     ctx.fillStyle = "#f8fafc";
     ctx.font = "700 11px monospace";
     ctx.textAlign = "left";
-    const maxChars = Math.max(8, Math.floor((node.w - 42) / 6.5));
-    const lbl = node.label.length > maxChars ? `${node.label.slice(0, maxChars - 1)}…` : node.label;
-    ctx.fillText(lbl, x0 + 12, y0 + 21);
+    const maxChars = Math.max(7, Math.floor((node.w - 42) / 6.5));
+    const lbl =
+      node.label.length > maxChars ? `${node.label.slice(0, maxChars - 1)}…` : node.label;
+    ctx.fillText(lbl, x0 + 11, y0 + 21);
 
-    // MESI pill on top-right
     ctx.fillStyle = mesiColor;
-    roundRect(ctx, x0 + node.w - 22, y0 + 9, 15, 15, 4);
+    roundRect(ctx, x0 + node.w - 22, y0 + 8, 15, 15, 4);
     ctx.fill();
     ctx.fillStyle = "#06090f";
     ctx.font = "700 9px monospace";
     ctx.textAlign = "center";
-    ctx.fillText(node.mesi, x0 + node.w - 14.5, y0 + 20);
+    ctx.fillText(node.mesi, x0 + node.w - 14.5, y0 + 19);
 
-    // Stats & status line
     ctx.fillStyle = node.rateLimited
       ? "#fbbf24"
       : node.running
@@ -697,18 +878,18 @@ export class MesiBusCanvas {
             : node.running
               ? "RUNNING"
               : node.lastAction || `L:${node.data.leases} R:${node.data.readers}`;
-    ctx.fillText(`${st} · ${node.msgs} msg`, x0 + 12, y0 + 42);
+    ctx.fillText(`${st} · ${node.msgs} msg`, x0 + 11, y0 + 42);
   }
 
   _drawFileNode(ctx, node) {
     const x0 = node.x - node.w / 2;
     const y0 = node.y - node.h / 2;
-    const selected = this.selectedId === node.id;
+    const selected = this.selectedId === node.id || this._hoveredId === node.id;
     const mesiColor = this.colors[node.mesi] || this.colors.S;
 
-    ctx.fillStyle = selected ? this.colors.cardSel : "#0b1220";
+    ctx.fillStyle = selected ? this.colors.cardSel : "#0b1324";
     ctx.strokeStyle = selected ? "#ffffff" : mesiColor;
-    ctx.lineWidth = selected ? 2 : 1.2;
+    ctx.lineWidth = selected ? 2 : 1.25;
     roundRect(ctx, x0, y0, node.w, node.h, 7);
     ctx.fill();
     ctx.stroke();
@@ -724,14 +905,15 @@ export class MesiBusCanvas {
     ctx.fillStyle = "#cbd5e1";
     ctx.font = "10px monospace";
     ctx.textAlign = "left";
-    const maxChars = Math.max(8, Math.floor((node.w - 34) / 6));
-    const lbl = node.label.length > maxChars ? `…${node.label.slice(-(maxChars - 1))}` : node.label;
+    const maxChars = Math.max(7, Math.floor((node.w - 34) / 6));
+    const lbl =
+      node.label.length > maxChars ? `…${node.label.slice(-(maxChars - 1))}` : node.label;
     ctx.fillText(lbl, x0 + 27, y0 + 20);
 
     ctx.fillStyle = this.colors.muted;
     ctx.font = "9px monospace";
     ctx.fillText(
-      `readers:${(node.data.readers || []).length} leases:${(node.data.leases || []).length}`,
+      `R:${(node.data.readers || []).length} L:${(node.data.leases || []).length}`,
       x0 + 10,
       y0 + 38,
     );
@@ -751,10 +933,10 @@ export class SequenceTimelineRenderer {
     this.viewHeight = 260;
 
     this.colors = {
-      bg: "#080d18",
+      bg: "#070b15",
       lifeline: "rgba(148, 163, 184, 0.22)",
-      fg: "#e2e8f0",
-      muted: "#94a3b8",
+      fg: "#e6edf7",
+      muted: "#8496b2",
       INTENT: "#38bdf8",
       GUIDANCE: "#34d399",
       CONTEXT: "#22d3ee",
@@ -776,6 +958,7 @@ export class SequenceTimelineRenderer {
 
     this.agents = [];
     this.events = [];
+    this.pairFilter = "ALL";
     this.lanes = [];
     this.rows = [];
 
@@ -783,6 +966,12 @@ export class SequenceTimelineRenderer {
     this._handleClick = this._handleClick.bind(this);
     window.addEventListener("resize", this.resize);
     this.canvas.addEventListener("click", this._handleClick);
+
+    if (typeof ResizeObserver === "function" && this.canvas.parentElement) {
+      this._ro = new ResizeObserver(() => this.resize());
+      this._ro.observe(this.canvas.parentElement);
+    }
+
     this.resize();
   }
 
@@ -790,7 +979,7 @@ export class SequenceTimelineRenderer {
     const parent = this.canvas.parentElement;
     const rect = parent ? parent.getBoundingClientRect() : this.canvas.getBoundingClientRect();
     this.dpr = window.devicePixelRatio || 1;
-    this.viewWidth = Math.max(540, rect.width || 720);
+    this.viewWidth = Math.max(460, Math.floor(rect.width || 720));
     const neededH = 68 + Math.max(4, this.events.length) * 32;
     this.viewHeight = Math.max(220, neededH);
     this.canvas.style.width = `${this.viewWidth}px`;
@@ -801,9 +990,32 @@ export class SequenceTimelineRenderer {
     this.draw();
   }
 
-  update(agents, events) {
-    this.agents = agents || [];
-    this.events = (events || []).slice(-35);
+  update(agentsOrEvents, eventsOrAgents, pairFilter = "ALL") {
+    let agents = [];
+    let events = [];
+    if (
+      Array.isArray(agentsOrEvents) &&
+      agentsOrEvents.length > 0 &&
+      agentsOrEvents[0] &&
+      agentsOrEvents[0].payload !== undefined
+    ) {
+      events = agentsOrEvents;
+      agents = Array.isArray(eventsOrAgents) ? eventsOrAgents : [];
+    } else {
+      agents = Array.isArray(agentsOrEvents) ? agentsOrEvents : [];
+      events = Array.isArray(eventsOrAgents) ? eventsOrAgents : [];
+    }
+    this.pairFilter = pairFilter || "ALL";
+    let sliced = events.slice(-35);
+    if (this.pairFilter !== "ALL") {
+      sliced = sliced.filter(
+        (ev) =>
+          ev.payload?.agent_id === this.pairFilter ||
+          ev.payload?.target === this.pairFilter,
+      );
+    }
+    this.agents = agents;
+    this.events = sliced;
     this.resize();
   }
 
@@ -829,7 +1041,7 @@ export class SequenceTimelineRenderer {
     const laneIds = [];
     const seen = new Set();
     for (const a of this.agents) {
-      if (!seen.has(a.id)) {
+      if (a?.id && !seen.has(a.id)) {
         seen.add(a.id);
         laneIds.push(a.id);
       }
@@ -859,7 +1071,6 @@ export class SequenceTimelineRenderer {
     }));
     const laneMap = new Map(this.lanes.map((l) => [l.id, l]));
 
-    // Vertical lifelines + header pills
     for (const lane of this.lanes) {
       ctx.strokeStyle = this.colors.lifeline;
       ctx.lineWidth = 1;
@@ -891,7 +1102,6 @@ export class SequenceTimelineRenderer {
       return;
     }
 
-    // Chronological rows advancing top-to-bottom
     this.rows = [];
     this.events.forEach((ev, idx) => {
       const y = 60 + idx * 32;
@@ -918,7 +1128,6 @@ export class SequenceTimelineRenderer {
       ctx.stroke();
       ctx.restore();
 
-      // Arrowhead
       const dir = rx >= sx ? 1 : -1;
       ctx.fillStyle = color;
       ctx.beginPath();
@@ -928,19 +1137,17 @@ export class SequenceTimelineRenderer {
       ctx.closePath();
       ctx.fill();
 
-      // Sender dot
       ctx.beginPath();
       ctx.arc(sx, y, 3.5, 0, Math.PI * 2);
       ctx.fill();
 
-      // Message label
       let summary = p.msg || p.plan || p.summary || (p.file ? `${p.file}:${p.symbol || ""}` : "");
       if (summary.length > 42) summary = `${summary.slice(0, 41)}…`;
       const text = `${type}${summary ? `: ${summary}` : ""}`;
       ctx.font = "10px monospace";
       const midX = (sx + rx) * 0.5;
       const tw = Math.min(usableW * 0.7, ctx.measureText(text).width + 12);
-      ctx.fillStyle = "#0b1324";
+      ctx.fillStyle = "#081224";
       roundRect(ctx, midX - tw / 2, y - 16, tw, 15, 4);
       ctx.fill();
       ctx.fillStyle = color;
