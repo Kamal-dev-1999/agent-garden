@@ -299,6 +299,12 @@ class TelemetryStore:
                     "pid": mgr["pid"] if mgr else None,
                     "model": mgr["model"] if mgr else "",
                     "elapsed_s": mgr["elapsed_s"] if mgr else 0.0,
+                    "retry_attempt": mgr["retry_attempt"] if mgr else 0,
+                    "max_retries": mgr["max_retries"] if mgr else 0,
+                    "rate_limited": mgr["rate_limited"] if mgr else False,
+                    "rate_limit_hits": mgr["rate_limit_hits"] if mgr else 0,
+                    "cooldown_until": mgr["cooldown_until"] if mgr else None,
+                    "wait_reason": mgr["wait_reason"] if mgr else "",
                 }
             )
 
@@ -308,12 +314,18 @@ class TelemetryStore:
             if orchestrator
             else {"status": "stopped", "pid": None, "repo_dir": "", "managed": False}
         )
+        rate_limits = (
+            orchestrator.get_rate_limit_status()
+            if orchestrator
+            else {"providers": {}, "defaults": {}}
+        )
 
         return {
             "ts": time.time(),
             "agents": agents,
             "managed_agents": managed_agents,
             "watcher": watcher_info,
+            "rate_limits": rate_limits,
             "leases": leases,
             "readers": readers,
             "invalidations": invalidations,
@@ -326,17 +338,27 @@ class TelemetryStore:
 
 
 def _state_signature(snapshot: dict[str, Any]) -> str:
-    """Compute canonical string of mutable state fields (excluding volatile timestamps)."""
+    """Compute canonical string of mutable state fields (excluding volatile countdowns)."""
+    providers_raw = (snapshot.get("rate_limits") or {}).get("providers", {})
+    providers_stable = {
+        k: {pk: pv for pk, pv in v.items() if pk != "cooldown_remaining_s"}
+        for k, v in providers_raw.items()
+    }
     stable = {
         "agents": [
             {k: v for k, v in a.items() if k not in ("last_seen", "elapsed_s")}
             for a in snapshot.get("agents", [])
         ],
         "managed_agents": [
-            {k: v for k, v in m.items() if k != "elapsed_s"}
+            {
+                k: v
+                for k, v in m.items()
+                if k not in ("elapsed_s", "cooldown_remaining_s")
+            }
             for m in snapshot.get("managed_agents", [])
         ],
         "watcher": snapshot.get("watcher", {}),
+        "rate_limits": providers_stable,
         "leases": [
             {k: v for k, v in l.items() if k != "pttl_ms"}
             for l in snapshot.get("leases", [])
@@ -377,6 +399,7 @@ def create_app() -> FastAPI:
     @app.on_event("startup")
     async def _startup() -> None:
         await store.connect()
+        asyncio.create_task(asyncio.to_thread(orchestrator._discover_models))
 
     @app.on_event("shutdown")
     async def _shutdown() -> None:
@@ -415,20 +438,62 @@ def create_app() -> FastAPI:
     async def api_agents() -> dict[str, Any]:
         return {"agents": orchestrator.list_agents()}
 
+    @app.get("/api/ratelimits")
+    async def api_ratelimits() -> dict[str, Any]:
+        return orchestrator.get_rate_limit_status()
+
     @app.post("/api/agents/launch")
     async def api_agents_launch(request: Request) -> dict[str, Any]:
         body = await _parse_json_body(request)
-        return await orchestrator.launch_fleet(
-            repo_dir=str(body.get("repo_dir", "")),
-            count=int(body.get("count", 3)),
-            model=str(body.get("model", "")),
-            timeout_secs=int(body.get("timeout_secs", 300)),
-            shared_goal=str(body.get("shared_goal", "")),
-            auto_setup_config=bool(body.get("auto_setup_config", True)),
-            restart_watcher=bool(body.get("restart_watcher", False)),
-            agents=body.get("agents"),
-            store=store,
-        )
+        try:
+            kwargs: dict[str, Any] = {
+                "repo_dir": str(body.get("repo_dir", "")),
+                "count": int(body.get("count", 3)),
+                "model": str(body.get("model", "")),
+                "timeout_secs": int(body.get("timeout_secs", 300)),
+                "shared_goal": str(body.get("shared_goal", "")),
+                "auto_setup_config": bool(body.get("auto_setup_config", True)),
+                "restart_watcher": bool(body.get("restart_watcher", False)),
+                "agents": body.get("agents"),
+                "store": store,
+            }
+            if "stagger_secs" in body and body["stagger_secs"] is not None:
+                kwargs["stagger_secs"] = float(body["stagger_secs"])
+            if (
+                "max_concurrent_per_provider" in body
+                and body["max_concurrent_per_provider"] is not None
+            ):
+                kwargs["max_concurrent_per_provider"] = int(
+                    body["max_concurrent_per_provider"]
+                )
+            if "max_retries" in body and body["max_retries"] is not None:
+                kwargs["max_retries"] = int(body["max_retries"])
+            if "base_cooldown_secs" in body and body["base_cooldown_secs"] is not None:
+                kwargs["base_cooldown_secs"] = float(body["base_cooldown_secs"])
+            if (
+                "rate_limit_grace_secs" in body
+                and body["rate_limit_grace_secs"] is not None
+            ):
+                kwargs["rate_limit_grace_secs"] = float(body["rate_limit_grace_secs"])
+            if (
+                "rate_limit_abort_hits" in body
+                and body["rate_limit_abort_hits"] is not None
+            ):
+                kwargs["rate_limit_abort_hits"] = int(body["rate_limit_abort_hits"])
+            if "auto_fallback" in body and body["auto_fallback"] is not None:
+                kwargs["auto_fallback"] = bool(body["auto_fallback"])
+            if (
+                "fallback_after_attempt" in body
+                and body["fallback_after_attempt"] is not None
+            ):
+                kwargs["fallback_after_attempt"] = int(body["fallback_after_attempt"])
+            if "fallback_models" in body and body["fallback_models"] is not None:
+                kwargs["fallback_models"] = list(body["fallback_models"])
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(
+                status_code=400, detail=f"Invalid numeric/type launch parameter: {exc}"
+            ) from exc
+        return await orchestrator.launch_fleet(**kwargs)
 
     @app.post("/api/agents/stop-all")
     async def api_agents_stop_all() -> dict[str, Any]:

@@ -28,6 +28,7 @@
 
       <div class="telemetry-group">
         <span id="ws-status" class="pill pill-warn">RECONNECTING</span>
+        <span id="provider-health-pill" class="pill pill-muted" title="Per-provider rate-limit and concurrency status">RATE: READY</span>
         <div class="metric-chip">
           <span class="metric-label">RUNNING</span>
           <strong id="running-count" class="metric-value accent-cyan">0</strong>
@@ -117,6 +118,32 @@
             <span>Sync AST watcher</span>
           </label>
         </div>
+
+        <details class="slots-accordion">
+          <summary>Rate-Limit Guard &amp; Pacing</summary>
+          <div class="policy-grid">
+            <div class="field-group">
+              <label class="field-label" for="max-concurrent-input">Max Parallel / Provider</label>
+              <input id="max-concurrent-input" class="input" type="number" value="2" min="1" max="8" />
+            </div>
+            <div class="field-group">
+              <label class="field-label" for="stagger-input">Stagger (s)</label>
+              <input id="stagger-input" class="input" type="number" value="4" min="0" max="60" step="0.5" />
+            </div>
+            <div class="field-group">
+              <label class="field-label" for="max-retries-input">429 Max Retries</label>
+              <input id="max-retries-input" class="input" type="number" value="3" min="0" max="10" />
+            </div>
+            <div class="field-group">
+              <label class="field-label" for="cooldown-input">Cooldown Base (s)</label>
+              <input id="cooldown-input" class="input" type="number" value="30" min="5" max="300" />
+            </div>
+          </div>
+          <label class="checkbox-label policy-toggle">
+            <input id="auto-fallback-check" type="checkbox" checked />
+            <span>Auto-rotate fallback model after persistent 429s</span>
+          </label>
+        </details>
 
         <details class="slots-accordion">
           <summary>Customize Individual Agent Slots</summary>
@@ -260,6 +287,7 @@
         <button class="chip" data-filter="GUIDANCE" type="button">GUIDANCE</button>
         <button class="chip" data-filter="INTENT" type="button">INTENT</button>
         <button class="chip" data-filter="AST_SIG_CHANGED" type="button">AST_DIFF</button>
+        <button class="chip" data-filter="RATE_LIMIT" type="button">RATE_LIMIT</button>
         <button class="chip" data-filter="TOMBSTONE" type="button">TOMBSTONE</button>
       </div>
 

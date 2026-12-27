@@ -22,6 +22,7 @@ const dom = {
   watcherStatus: document.getElementById("watcher-status"),
   btnRestartWatcher: document.getElementById("btn-restart-watcher"),
   wsStatus: document.getElementById("ws-status"),
+  providerHealthPill: document.getElementById("provider-health-pill"),
   runningCount: document.getElementById("running-count"),
   activeAgents: document.getElementById("active-agents"),
   eventsPerMin: document.getElementById("events-per-min"),
@@ -45,6 +46,11 @@ const dom = {
   agentSlotsSummary: document.getElementById("agent-slots-summary"),
   modelSelect: document.getElementById("model-select"),
   timeoutInput: document.getElementById("timeout-input"),
+  maxConcurrentInput: document.getElementById("max-concurrent-input"),
+  staggerInput: document.getElementById("stagger-input"),
+  maxRetriesInput: document.getElementById("max-retries-input"),
+  cooldownInput: document.getElementById("cooldown-input"),
+  autoFallbackCheck: document.getElementById("auto-fallback-check"),
   sharedGoalInput: document.getElementById("shared-goal-input"),
   autoInitCheck: document.getElementById("auto-init-check"),
   restartWatcherCheck: document.getElementById("restart-watcher-check"),
@@ -105,6 +111,7 @@ let currentSnapshot = {
   agents: [],
   managed_agents: [],
   watcher: { status: "stopped", pid: null, repo_dir: "", managed: false },
+  rate_limits: { providers: {}, defaults: {} },
   leases: [],
   readers: {},
   invalidations: {},
@@ -258,6 +265,40 @@ function renderWatcherAndRepo(snapshot) {
     dom.watcherBadge.className =
       w.status === "running" || externalActive ? "pill pill-ok" : "pill pill-off";
   }
+
+  renderProviderHealth(snapshot);
+}
+
+function renderProviderHealth(snapshot) {
+  if (!dom.providerHealthPill) return;
+  const providers = snapshot?.rate_limits?.providers || {};
+  const entries = Object.values(providers);
+  if (entries.length === 0) {
+    dom.providerHealthPill.textContent = "RATE: READY";
+    dom.providerHealthPill.className = "pill pill-muted";
+    return;
+  }
+  const nowSec = Date.now() / 1000;
+  const throttled = entries.filter((p) => p.cooldown_until && p.cooldown_until > nowSec);
+  if (throttled.length > 0) {
+    const p = throttled[0];
+    const rem = Math.ceil(Math.max(0, p.cooldown_until - nowSec));
+    dom.providerHealthPill.textContent = `${String(p.provider || "API").toUpperCase()} COOLDOWN ${rem}s`;
+    dom.providerHealthPill.className = "pill pill-warn";
+    return;
+  }
+  const activeCount = entries.reduce((acc, p) => acc + (p.in_flight_count || 0), 0);
+  const total429 = entries.reduce((acc, p) => acc + (p.total_429_incidents || 0), 0);
+  if (total429 > 0 && activeCount > 0) {
+    dom.providerHealthPill.textContent = `RATE: ${activeCount} ACTIVE (${total429}×429)`;
+    dom.providerHealthPill.className = "pill pill-info";
+  } else if (activeCount > 0) {
+    dom.providerHealthPill.textContent = `RATE: ${activeCount} ACTIVE`;
+    dom.providerHealthPill.className = "pill pill-ok";
+  } else {
+    dom.providerHealthPill.textContent = total429 > 0 ? `RATE: READY (${total429}×429)` : "RATE: READY";
+    dom.providerHealthPill.className = "pill pill-muted";
+  }
 }
 
 function renderFleetRoster(snapshot) {
@@ -296,10 +337,15 @@ function renderFleetRoster(snapshot) {
     }
   }
 
+  const activeStatuses = new Set(["running", "queued", "cooling_down", "retrying"]);
+  const activeTotal = rows.filter((r) => activeStatuses.has(r.status)).length;
   const runningTotal = rows.filter((r) => r.status === "running").length;
   if (dom.runningCount) dom.runningCount.textContent = String(runningTotal);
   if (dom.rosterSummary) {
-    dom.rosterSummary.textContent = `${runningTotal} running / ${rows.length} total`;
+    const queuedTotal = rows.filter((r) => r.status === "queued" || r.status === "cooling_down" || r.status === "retrying").length;
+    dom.rosterSummary.textContent = queuedTotal > 0
+      ? `${runningTotal} run / ${queuedTotal} wait / ${rows.length} total`
+      : `${runningTotal} running / ${rows.length} total`;
   }
 
   // Update Log Agent dropdown preserving selection
@@ -324,39 +370,68 @@ function renderFleetRoster(snapshot) {
     return;
   }
 
+  const nowSec = Date.now() / 1000;
   dom.fleetRoster.innerHTML = rows
     .map((a) => {
       const st = a.status || "external";
+      const isActive = activeStatuses.has(st);
+      const isRateLimited = Boolean(a.rate_limited || st === "cooling_down");
+      const cardCls = isRateLimited && st === "running" ? `${st} rate_limited` : st;
+      let badgeLabel = st;
+      if (st === "cooling_down" && a.cooldown_until) {
+        const rem = Math.max(0, Math.ceil(a.cooldown_until - nowSec));
+        badgeLabel = `cooldown ${rem}s`;
+      } else if (st === "running" && a.rate_limited) {
+        badgeLabel = `429 retry`;
+      } else if (st === "queued") {
+        badgeLabel = "queued";
+      }
+
       const badgeCls =
-        st === "running"
-          ? "online"
-          : st === "completed"
-            ? "completed"
-            : st === "killed" || st === "failed" || st === "timed_out"
-              ? "offline"
-              : "idle";
+        st === "running" && a.rate_limited
+          ? "warning"
+          : st === "running"
+            ? "online"
+            : st === "cooling_down" || st === "retrying"
+              ? "warning"
+              : st === "queued"
+                ? "queued"
+                : st === "completed"
+                  ? "completed"
+                  : st === "killed" || st === "failed" || st === "timed_out"
+                    ? "offline"
+                    : "idle";
       const stopBtn =
-        a.managed && st === "running"
+        a.managed && isActive
           ? `<button class="btn btn-xs btn-danger roster-stop" data-id="${escapeHtml(a.id)}" type="button">Stop</button>`
           : "";
       const logsBtn = a.managed
         ? `<button class="btn btn-xs btn-ghost roster-logs" data-id="${escapeHtml(a.id)}" type="button">Logs</button>`
         : "";
       const relaunchBtn = `<button class="btn btn-xs btn-accent-outline roster-relaunch" data-id="${escapeHtml(a.id)}" type="button">Relaunch</button>`;
+      const retryNote = a.retry_attempt > 0 ? ` · R${a.retry_attempt}/${a.max_retries || 0}` : "";
+      const fallbackNote = a.primary_model && a.model && a.primary_model !== a.model ? " · fallback" : "";
+      const subReason = a.wait_reason || (a.rate_limited ? a.last_error : "");
+      const subLine = subReason
+        ? `<div class="card-subreason">${escapeHtml(subReason.slice(0, 96))}</div>`
+        : "";
+      const clockCls = isActive ? "elapsed-clock live" : "elapsed-clock";
       return `
-        <div class="agent-card ${escapeHtml(st)}" data-agent-id="${escapeHtml(a.id)}" data-started-at="${a.started_at || ""}">
+        <div class="agent-card ${escapeHtml(cardCls)}" data-agent-id="${escapeHtml(a.id)}" data-started-at="${a.started_at || ""}" data-cooldown-until="${a.cooldown_until || ""}">
           <div class="card-header">
             <span class="agent-id">${escapeHtml(a.id)}</span>
-            <span class="status-badge ${badgeCls}">${escapeHtml(st)}</span>
+            <span class="status-badge ${badgeCls}">${escapeHtml(badgeLabel)}</span>
           </div>
           <div class="card-meta">
-            <span>${escapeHtml((a.model || a.role || "external").split("/").slice(-1)[0])}</span>
-            <span>${a.pid ? `pid ${a.pid} · ` : ""}<span class="elapsed-clock">${formatDuration(a.elapsed_s)}</span></span>
+            <span>${escapeHtml((a.model || a.role || "external").split("/").slice(-1)[0])}${escapeHtml(retryNote)}${escapeHtml(fallbackNote)}</span>
+            <span>${a.pid ? `pid ${a.pid} · ` : ""}<span class="${clockCls}">${formatDuration(a.elapsed_s)}</span></span>
           </div>
+          ${subLine}
           <div class="card-stats">
             <span>L:${a.leases || 0}</span>
             <span>R:${a.readers || 0}</span>
             <span>I:${a.invalidations || 0}</span>
+            <span>429:${a.rate_limit_hits || 0}</span>
             <span>MSG:${a.msgs || 0}</span>
           </div>
           <div class="card-actions">
@@ -421,6 +496,14 @@ function renderPeerDialogues() {
         `;
       } else if (type === "TOMBSTONE") {
         body = `<div>${escapeHtml(p.summary || "")}</div><div class="diff-preview"><span class="diff-removed">${escapeHtml(p.error_sig || "")}</span></div>`;
+      } else if (type === "AGENT_RATE_LIMITED") {
+        body = `<div>HTTP 429 on <strong>${escapeHtml(p.model || p.provider || "")}</strong> (hits=${escapeHtml(p.hits || 1)})</div><div class="muted">${escapeHtml(p.reason || "")}</div>`;
+      } else if (type === "AGENT_COOLDOWN") {
+        body = `<div>Cooldown <strong>${escapeHtml(p.cooldown_secs || "")}s</strong> before retry ${escapeHtml(p.retry_attempt || 1)}/${escapeHtml(p.max_retries || 1)}</div><div class="muted">next: ${escapeHtml(p.next_model || "")}</div>`;
+      } else if (type === "AGENT_RETRYING") {
+        body = `<div>Resuming retry ${escapeHtml(p.retry_attempt || 1)}/${escapeHtml(p.max_retries || 1)} (${escapeHtml(p.model || "")})</div>`;
+      } else if (type === "AGENT_QUEUED") {
+        body = `<div>Queued on <strong>${escapeHtml(p.provider || "")}</strong> (${escapeHtml(p.reason || "")})</div>`;
       } else {
         body = `<div class="muted">${escapeHtml(JSON.stringify(p))}</div>`;
       }
@@ -442,12 +525,21 @@ function renderPeerDialogues() {
     .join("");
 }
 
+const RATE_LIMIT_EVENT_TYPES = new Set([
+  "AGENT_RATE_LIMITED",
+  "AGENT_COOLDOWN",
+  "AGENT_RETRYING",
+  "AGENT_QUEUED",
+]);
+
 function renderFeed() {
   if (!dom.feed) return;
   const filtered = liveEvents.filter((ev) => {
     const type = (ev.type || "").toUpperCase();
     const agent = ev.payload?.agent_id || "";
-    const typeMatch = activeTypeFilter === "ALL" || type === activeTypeFilter;
+    const typeMatch =
+      activeTypeFilter === "ALL" ||
+      (activeTypeFilter === "RATE_LIMIT" ? RATE_LIMIT_EVENT_TYPES.has(type) : type === activeTypeFilter);
     const agentMatch = activeAgentFilter === "ALL" || agent === activeAgentFilter;
     return typeMatch && agentMatch;
   });
@@ -696,9 +788,12 @@ function showInspector(item) {
       <div class="insp-row"><span class="insp-k">Agent ID</span><span class="insp-v">${escapeHtml(item.id)}</span></div>
       <div class="insp-row"><span class="insp-k">MESI State</span><span class="insp-v"><span class="mesi-pill ${escapeHtml(item.mesi || "S")}">${escapeHtml(item.mesi || "S")}</span></span></div>
       <div class="insp-row"><span class="insp-k">Runtime</span><span class="insp-v">${escapeHtml(mgr ? `${mgr.status} (pid ${mgr.pid || "-"})` : "external peer")}</span></div>
+      ${mgr ? `<div class="insp-row"><span class="insp-k">Retries / 429s</span><span class="insp-v">${mgr.retry_attempt || 0}/${mgr.max_retries || 0} retries · ${mgr.rate_limit_hits || 0}× HTTP 429</span></div>` : ""}
+      ${mgr?.session_id ? `<div class="insp-row"><span class="insp-k">Session ID</span><span class="insp-v">${escapeHtml(mgr.session_id)}</span></div>` : ""}
+      ${mgr?.wait_reason ? `<div class="insp-row"><span class="insp-k">Gate / Reason</span><span class="insp-v">${escapeHtml(mgr.wait_reason)}</span></div>` : ""}
       <div class="insp-actions">
         ${mgr ? `<button class="btn btn-xs btn-ghost insp-logs" data-id="${escapeHtml(item.id)}" type="button">View Console</button>` : ""}
-        ${mgr && mgr.status === "running" ? `<button class="btn btn-xs btn-danger insp-stop" data-id="${escapeHtml(item.id)}" type="button">Stop Agent</button>` : ""}
+        ${mgr && ["running", "queued", "cooling_down", "retrying"].includes(mgr.status) ? `<button class="btn btn-xs btn-danger insp-stop" data-id="${escapeHtml(item.id)}" type="button">Stop Agent</button>` : ""}
       </div>
       <div class="section-title" style="margin-top:8px">Recent Comms (${recentMsgs.length})</div>
       <pre class="diff-preview">${escapeHtml(JSON.stringify(recentMsgs.slice(-8), null, 2))}</pre>
@@ -842,6 +937,11 @@ function bindEvents() {
     const count = Math.max(1, Math.min(8, parseInt(dom.agentCountInput?.value || "3", 10) || 3));
     const model = dom.modelSelect?.value || configModels[0];
     const timeout_secs = parseInt(dom.timeoutInput?.value || "300", 10) || 300;
+    const max_concurrent_per_provider = Math.max(1, Math.min(8, parseInt(dom.maxConcurrentInput?.value || "2", 10) || 2));
+    const stagger_secs = Math.max(0, Math.min(60, parseFloat(dom.staggerInput?.value || "4") || 0));
+    const max_retries = Math.max(0, Math.min(10, parseInt(dom.maxRetriesInput?.value || "3", 10) || 0));
+    const base_cooldown_secs = Math.max(5, Math.min(300, parseFloat(dom.cooldownInput?.value || "30") || 30));
+    const auto_fallback = Boolean(dom.autoFallbackCheck?.checked ?? true);
     const shared_goal = dom.sharedGoalInput?.value.trim() || "";
     const auto_setup_config = Boolean(dom.autoInitCheck?.checked);
     const restart_watcher = Boolean(dom.restartWatcherCheck?.checked);
@@ -861,6 +961,11 @@ function bindEvents() {
         count,
         model,
         timeout_secs,
+        stagger_secs,
+        max_concurrent_per_provider,
+        max_retries,
+        base_cooldown_secs,
+        auto_fallback,
         shared_goal,
         auto_setup_config,
         restart_watcher,
@@ -908,6 +1013,11 @@ function bindEvents() {
           count: 1,
           model: prev?.model || dom.modelSelect?.value || configModels[0],
           timeout_secs: prev?.timeout_secs || parseInt(dom.timeoutInput?.value || "300", 10) || 300,
+          stagger_secs: Math.max(0, Math.min(60, parseFloat(dom.staggerInput?.value || "4") || 0)),
+          max_concurrent_per_provider: Math.max(1, Math.min(8, parseInt(dom.maxConcurrentInput?.value || "2", 10) || 2)),
+          max_retries: Math.max(0, Math.min(10, parseInt(dom.maxRetriesInput?.value || "3", 10) || 0)),
+          base_cooldown_secs: Math.max(5, Math.min(300, parseFloat(dom.cooldownInput?.value || "30") || 30)),
+          auto_fallback: Boolean(dom.autoFallbackCheck?.checked ?? true),
           shared_goal: dom.sharedGoalInput?.value.trim() || "",
           auto_setup_config: Boolean(dom.autoInitCheck?.checked),
           restart_watcher: false,
@@ -1081,6 +1191,22 @@ async function initMissionControl() {
     if (dom.repoDirInput && cfg.default_repo) {
       dom.repoDirInput.value = cfg.default_repo;
     }
+    const rlDef = cfg.rate_limit_defaults || {};
+    if (dom.maxConcurrentInput && rlDef.max_concurrent_per_provider != null) {
+      dom.maxConcurrentInput.value = String(rlDef.max_concurrent_per_provider);
+    }
+    if (dom.staggerInput && rlDef.stagger_secs != null) {
+      dom.staggerInput.value = String(rlDef.stagger_secs);
+    }
+    if (dom.maxRetriesInput && rlDef.max_retries != null) {
+      dom.maxRetriesInput.value = String(rlDef.max_retries);
+    }
+    if (dom.cooldownInput && rlDef.base_cooldown_secs != null) {
+      dom.cooldownInput.value = String(rlDef.base_cooldown_secs);
+    }
+    if (dom.autoFallbackCheck && typeof rlDef.auto_fallback === "boolean") {
+      dom.autoFallbackCheck.checked = rlDef.auto_fallback;
+    }
     if (dom.repoPresets && Array.isArray(cfg.presets) && cfg.presets.length > 0) {
       dom.repoPresets.innerHTML = cfg.presets
         .map(
@@ -1106,17 +1232,26 @@ async function initMissionControl() {
 
   connectWS();
 
-  // Single clean 1s ticker for live clocks, lease TTL bars, and sparkline
+  // Single clean 1s ticker for live clocks, cooldown countdowns, lease TTL bars, and sparkline
   setInterval(() => {
     const nowSec = Date.now() / 1000;
-    dom.fleetRoster?.querySelectorAll(".agent-card.running").forEach((card) => {
+    dom.fleetRoster?.querySelectorAll(".agent-card").forEach((card) => {
       const aid = card.dataset.agentId;
       const mgr = (currentSnapshot.managed_agents || []).find((m) => m.id === aid);
+      if (!mgr) return;
       const clock = card.querySelector(".elapsed-clock");
-      if (mgr && mgr.started_at && clock) {
+      if (clock && mgr.started_at && ["running", "queued", "cooling_down", "retrying"].includes(mgr.status)) {
         clock.textContent = formatDuration(nowSec - mgr.started_at);
       }
+      if (mgr.status === "cooling_down" && mgr.cooldown_until) {
+        const badge = card.querySelector(".status-badge");
+        if (badge) {
+          const rem = Math.max(0, Math.ceil(mgr.cooldown_until - nowSec));
+          badge.textContent = `cooldown ${rem}s`;
+        }
+      }
     });
+    renderProviderHealth(currentSnapshot);
     if (activeTab === "vault") renderLeasesAndVault();
     updateSparkline();
   }, 1000);

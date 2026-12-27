@@ -66,6 +66,10 @@ export class MesiBusCanvas {
       INTENT: "#38bdf8",
       READ: "#f59e0b",
       TOMBSTONE: "#f43f5e",
+      AGENT_RATE_LIMITED: "#f59e0b",
+      AGENT_COOLDOWN: "#f59e0b",
+      AGENT_RETRYING: "#34d399",
+      AGENT_QUEUED: "#94a3b8",
     };
 
     this.snapshot = {
@@ -212,7 +216,10 @@ export class MesiBusCanvas {
       const arch = n > 2 ? Math.sin(frac * Math.PI) * 32 : 0;
       const y = topY - arch * 0.45;
       const mgr = managedMap.get(ag.id);
-      const isRunning = mgr ? mgr.status === "running" : ag.process_status === "running";
+      const pStatus = mgr ? mgr.status : ag.process_status || "bus";
+      const isRunning = pStatus === "running";
+      const isWaiting = pStatus === "queued" || pStatus === "cooling_down" || pStatus === "retrying";
+      const isRateLimited = Boolean((mgr && mgr.rate_limited) || ag.rate_limited || pStatus === "cooling_down");
 
       let mesi = "S";
       if (ag.state === "invalid" || ag.invalidations > 0) mesi = "I";
@@ -226,7 +233,9 @@ export class MesiBusCanvas {
         accent: agentColor(ag.id),
         mesi,
         running: isRunning,
-        processStatus: mgr ? mgr.status : ag.process_status || "bus",
+        waiting: isWaiting,
+        rateLimited: isRateLimited,
+        processStatus: pStatus,
         msgs: msgCounts.get(ag.id) || 0,
         lastAction: lastAction.get(ag.id) || "",
         x,
@@ -525,10 +534,14 @@ export class MesiBusCanvas {
     const selected = this.selectedId === node.id;
     const mesiColor = this.colors[node.mesi] || this.colors.S;
 
-    if (node.running) {
+    if (node.running || node.rateLimited || node.waiting) {
       const glow = 0.25 + 0.2 * Math.sin(this.phase * 1.8);
       ctx.save();
-      ctx.strokeStyle = `rgba(34, 197, 94, ${glow})`;
+      ctx.strokeStyle = node.rateLimited
+        ? `rgba(245, 158, 11, ${glow})`
+        : node.waiting
+          ? `rgba(56, 189, 248, ${glow * 0.8})`
+          : `rgba(34, 197, 94, ${glow})`;
       ctx.lineWidth = 4;
       roundRect(ctx, x0 - 3, y0 - 3, node.w + 6, node.h + 6, 10);
       ctx.stroke();
@@ -536,7 +549,15 @@ export class MesiBusCanvas {
     }
 
     ctx.fillStyle = selected ? this.colors.cardSel : this.colors.card;
-    ctx.strokeStyle = selected ? "#ffffff" : node.running ? "#22c55e" : node.accent;
+    ctx.strokeStyle = selected
+      ? "#ffffff"
+      : node.rateLimited
+        ? "#f59e0b"
+        : node.running
+          ? "#22c55e"
+          : node.waiting
+            ? "#38bdf8"
+            : node.accent;
     ctx.lineWidth = selected ? 2 : 1.4;
     roundRect(ctx, x0, y0, node.w, node.h, 8);
     ctx.fill();
@@ -565,10 +586,24 @@ export class MesiBusCanvas {
     ctx.fillText(node.mesi, x0 + node.w - 14.5, y0 + 20);
 
     // Stats & status line
-    ctx.fillStyle = node.running ? "#4ade80" : this.colors.muted;
+    ctx.fillStyle = node.rateLimited
+      ? "#fbbf24"
+      : node.running
+        ? "#4ade80"
+        : node.waiting
+          ? "#7dd3fc"
+          : this.colors.muted;
     ctx.font = "10px monospace";
     ctx.textAlign = "left";
-    const st = node.running ? "RUNNING" : node.lastAction || `L:${node.data.leases} R:${node.data.readers}`;
+    const st = node.processStatus === "cooling_down"
+      ? "COOLDOWN"
+      : node.processStatus === "queued"
+        ? "QUEUED"
+        : node.rateLimited
+          ? "429 WAIT"
+          : node.running
+            ? "RUNNING"
+            : node.lastAction || `L:${node.data.leases} R:${node.data.readers}`;
     ctx.fillText(`${st} · ${node.msgs} msg`, x0 + 12, y0 + 42);
   }
 
@@ -636,6 +671,10 @@ export class SequenceTimelineRenderer {
       AGENT_STARTED: "#22c55e",
       AGENT_EXITED: "#94a3b8",
       AGENT_KILLED: "#f43f5e",
+      AGENT_RATE_LIMITED: "#f59e0b",
+      AGENT_COOLDOWN: "#f59e0b",
+      AGENT_RETRYING: "#34d399",
+      AGENT_QUEUED: "#94a3b8",
     };
 
     this.agents = [];
