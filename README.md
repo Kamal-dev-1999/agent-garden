@@ -1,5 +1,7 @@
 # MESI-MCP & Swarm Studio
 
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
 **Stop concurrent AI coding agents from overwriting each other, burning tokens on whole-file reads, and editing against stale code.**
 
 `mesi-mcp` is a local-first **Code Property Graph (CPG)** context engine, **MESI cache-coherency MCP proxy**, **Tree-sitter AST blast-radius watcher**, and **Swarm Studio** orchestrator for running multiple AI coding agents (**OpenCode**, **Claude Code**, **Cursor**, or any stdio MCP client) concurrently on one repository—**with Redis or in zero-dependency Embedded SQLite mode**.
@@ -289,3 +291,9 @@ src/mesi_mcp/
 - **MCP-layer preemption:** `SEMANTIC_CONFLICT` and `LEASE_CONFLICT` write blocks apply to file tool calls routed through `mesi-bus`. Direct edits made outside MCP still trigger `watcher.py` AST signature/deletion detection and invalidate peer readers on disk, though pre-write interception only fires on `mesi-bus` writes.
 - **Heartbeat-backed leases:** Initial `bus_intent` leases carry a 30s TTL (`ttl_ms = 30000`) and are automatically extended while the owning proxy stays alive (covering transferred `bus_handoff` leases too), preventing crashed-agent deadlocks while supporting long edits.
 - **Single-host local execution:** Designed for collaborating agents sharing one local filesystem and `.mesi/state.db` (plus optional local Redis on `127.0.0.1:6379`).
+
+---
+
+## License
+
+This project is licensed under the **MIT License** — see the [LICENSE](LICENSE) file for details.
